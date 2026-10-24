@@ -3,129 +3,96 @@
 \usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
 \usepackage{lmodern}
-\usepackage[margin=2.2cm]{geometry}
+\usepackage[margin=2.3cm]{geometry}
 \usepackage{amsmath,amssymb}
 \usepackage{booktabs}
 \usepackage{tabularx}
 \usepackage{array}
-\usepackage{xcolor}
-\usepackage{hyperref}
-\usepackage{tikz}
-\usetikzlibrary{shapes.geometric, arrows.meta, positioning}
 
-\definecolor{cuBlue}{RGB}{20, 60, 120}
-\hypersetup{
-    colorlinks=true,
-    linkcolor=cuBlue,
-    urlcolor=cuBlue,
-    citecolor=cuBlue
-}
+\setlength{\parskip}{0.4em}
+\setlength{\parindent}{0pt}
 
-\title{\textbf{Disk-Based Two-Level IVF-PQ Index\\for 20M-Vector Semantic Search}\\[0.4em]
-\large Advanced Database Systems -- Design Document}
-\author{Computer Engineering Department, Faculty of Engineering, Cairo University}
+\title{\textbf{Advanced Database Systems -- Project Design Document\\Two-Level IVF-PQ Index for 20M Vectors}}
+\author{Computer Engineering Department -- Cairo University}
 \date{\today}
 
 \begin{document}
 \maketitle
 
-% ============================================================================
 \section{Overview and Architecture}
-% ============================================================================
-Our goal is to build an on-disk index that finds the top-10 most similar vectors by cosine similarity over 20,000,000 sentence embeddings (64 dimensions, \texttt{float32}, 256 bytes per row, about 5.12 GB total). During retrieval, our code has to stay under 200 MB of RAM, finish each query in under 3 seconds, and never cache anything between queries. The grading script evaluates our solution using a cost formula:
-\begin{equation}
-    \text{cost} = \text{bytes\_read} + 100 \times \frac{\text{dist\_bytes}}{256}.
-\end{equation}
-Scanning and comparing a raw \texttt{float32} vector costs 356 units, and missing any of the seven recall targets ($0.75$ to $0.99$) slaps us with a heavy brute-force penalty of $7.12 \times 10^9$ units ($98.5$ on the $10\log_{10}$ scale).
+The goal of this project is to find the top-10 nearest neighbours by cosine similarity over 20 million 64-dimensional \texttt{float32} vectors (256 bytes per row, or 5.12 GB on disk). During retrieval, our code cannot use more than 200 MB of RAM, must finish each query within 3 seconds, and is not allowed to cache anything in memory between calls to \texttt{retrieve\_one()}.
 
-To keep disk I/O and distance computations low, we designed a \textbf{Two-Level Inverted File with Product Quantization (IVF-PQ), Separated Row IDs, and Exact \texttt{float32} Re-Ranking}:
+The grading script ranks solutions using the cost model:
+\[
+    \text{cost} = \text{bytes\_read} + 100 \times \frac{\text{dist\_bytes}}{256}
+\]
+Under this formula, reading and comparing one uncompressed \texttt{float32} vector costs $256 + 100 = 356$ units (or 360 units if we also read a 4-byte row ID). If a submission misses any of the 7 recall targets ($0.75, 0.80, 0.85, 0.90, 0.95, 0.98, 0.99$), that target gets the full brute-force cost of $7.12 \times 10^9$ ($98.5$ on the $10\log_{10}$ scale), which raises the overall average by about 4 points. Because of that penalty, making sure we actually hit 0.98 and 0.99 is much more important than shaving a tiny bit of cost off the 0.75 run.
 
-\begin{center}
-\begin{tikzpicture}[
-    node distance=0.55cm and 0.6cm,
-    stage/.style={rectangle, rounded corners=2pt, draw=cuBlue, thick, fill=cuBlue!5,
-                  text width=2.5cm, align=center, minimum height=1.3cm, font=\footnotesize\sffamily},
-    arrow/.style={-{Stealth[length=2.2mm]}, thick, draw=cuBlue}
-]
-    \node[stage] (s1) {\textbf{1. Coarse + Fine}\\Score super \& child centroids $\to$ top $P$};
-    \node[stage, right=of s1] (s2) {\textbf{2. Shared LUT}\\Rotate $\mathbf{q}$ (PCA)\\Build $16\times 256$ LUT};
-    \node[stage, right=of s2] (s3) {\textbf{3. Scan PQ Codes}\\Read $16\text{ B}$ codes\\($22.25$ units) $\to$ top $R$};
-    \node[stage, right=of s3] (s4) {\textbf{4. Fetch $R$ IDs}\\Read $R \times 4\text{ B}$ IDs\\from \texttt{ids.u32}};
-    \node[stage, right=of s4] (s5) {\textbf{5. Exact Re-Rank}\\Seek $R \times 256\text{ B}$ rows\\in raw DB $\to$ top $10$};
+Our index is a \textbf{Two-Level Inverted File with Residual Product Quantization (IVF-PQ) and Exact Re-Ranking}:
+\begin{itemize}
+    \item \textbf{Cosine as dot product + PCA rotation:} We normalize all vectors when building the index and normalize the query at the start of \texttt{retrieve\_one()}, which turns cosine similarity into a plain dot product. We also multiply vectors by a $64 \times 64$ orthogonal PCA matrix so that all 16 PQ subspaces get roughly the same variance. Rotating the query costs about 23k units per query ($16,384\text{ B}$ read + 64 dot products).
+    \item \textbf{Two-level \texttt{int8} centroids:} In a flat IVF index with $4,096$ \texttt{float32} centroids, just scanning the centroids costs $4,096 \times 356 = 1.46\text{M}$ units per query. Storing centroids as \texttt{int8} drops each centroid check from 356 units to about 90 units (around 0.36M for 4,096 centroids). To make the inverted lists much smaller without blowing up the centroid scan, we use a two-level hierarchy ($32,768$ child centroids grouped under $256$ super-clusters, so each list has around 610 vectors on average).
+    \item \textbf{Residual PQ with one shared lookup table:} Instead of quantizing raw vectors, we quantize the residual (the vector minus its dequantized child centroid) into a 16-byte PQ code ($M = 16$ subspaces of 4 dimensions, $256$ codewords each). With L2 distance, residual PQ needs a new lookup table for every probed list, which is expensive. With inner product, $\langle \mathbf{q}, \mathbf{c} + \mathbf{r} \rangle = \langle \mathbf{q}, \mathbf{c} \rangle + \langle \mathbf{q}, \mathbf{r} \rangle$. We already have $\langle \mathbf{q}, \mathbf{c} \rangle$ from the child centroid scan, so one single $16 \times 256$ lookup table works for every list we probe.
+    \item \textbf{Separate file for row IDs:} If we store the 4-byte row ID right next to each 16-byte PQ code, we have to read 20 bytes per candidate (26.25 units). Instead, we store only the 16-byte codes in \texttt{codes.u8} and put the 4-byte IDs in the exact same order in a separate file (\texttt{ids.u32}). That way, scanning a candidate only reads 16 bytes ($16 + 6.25 = 22.25$ units, about 16 times cheaper than a raw vector), and we only read the 4-byte IDs for the best $R$ candidates that make the shortlist.
+    \item \textbf{Exact \texttt{float32} re-ranking:} PQ is lossy, so after scanning the probed lists we take the top $R$ candidates, read their row IDs from \texttt{ids.u32}, sort those IDs, seek to their exact rows in the raw 5.12 GB database file, and compute the exact cosine similarity (dividing by each raw row's norm). We decided against adding a middle \texttt{int8} re-ranking stage because direct \texttt{float32} re-ranking for a few hundred rows is already cheap and avoids any grey area over how decoding \texttt{int8} in RAM is counted.
+\end{itemize}
 
-    \draw[arrow] (s1) -- (s2);
-    \draw[arrow] (s2) -- (s3);
-    \draw[arrow] (s3) -- (s4);
-    \draw[arrow] (s4) -- (s5);
-\end{tikzpicture}
-\end{center}
-
-\begin{enumerate}
-    \item \textbf{Normalization and PCA Rotation:} We normalize database vectors when building the index and normalize queries at retrieval time so cosine similarity turns into a simple dot product. We also apply a $64 \times 64$ PCA rotation matrix to balance the variance across our $16$ four-dimensional PQ subspaces.
-    \item \textbf{Centroid Routing (\texttt{int8} Quantization \& Two-Level Hierarchy):} Scanning a flat set of $4,096$ raw \texttt{float32} centroids costs around 1.46M units per query. By quantizing centroids to \texttt{int8} and organizing $32,768$ fine child lists under $256$ super-clusters, we cut the centroid comparison floor down to about $0.1\text{M}$ to $0.4\text{M}$ units while keeping average list sizes around $610$ vectors.
-    \item \textbf{Shared-LUT Residual PQ with Separated Row IDs:} Each vector's residual (vector minus its dequantized child centroid) is compressed into a $16\text{-byte}$ PQ code ($M=16, K^*=256$). Because inner-product scoring lets us add the centroid dot product directly to the residual sum, one single $16 \times 256$ lookup table serves every probed list. Furthermore, we store the $4\text{-byte}$ row IDs in a separate file (\texttt{ids.u32}) rather than interleaving them with the codes. This means scanning a candidate reads only $16\text{ bytes}$ instead of $20$, costing $16 + 100 \times \frac{16}{256} = \mathbf{22.25\text{ units}}$---about 16 times cheaper than a raw vector.
-    \item \textbf{Two-Stage Exact Re-Ranking:} For the top $R$ approximate candidates from our PQ scan, we fetch their row IDs from \texttt{ids.u32}, sort the IDs so our disk reads move forward smoothly, fetch the raw $256\text{ B}$ vectors from the database file, compute exact cosine similarity, and return the top 10.
-\end{enumerate}
-
-% ============================================================================
 \section{Data Structures and File Layout}
-% ============================================================================
-Our \texttt{\_\_init\_\_()} method only stores string file paths to respect the no-caching rule. Table~\ref{tab:files} shows the binary files we write for our $32,768$-list layout ($256$ super-clusters $\times 128$ child clusters).
+To follow the no-caching rule, \texttt{\_\_init\_\_()} only stores file path strings on \texttt{self}. Table~\ref{tab:files} shows the files written to disk for our 32,768-list index.
 
 \begin{table}[h!]
 \centering
-\caption{On-disk binary layout for $N = 20,000,000$ ($32,768$ lists).}
-\label{tab:files}
 \small
+\caption{Index files on disk for $N = 20,000,000$ ($256$ super-clusters $\times 128$ child clusters).}
+\label{tab:files}
 \begin{tabularx}{\linewidth}{@{} l l r r >{\raggedright\arraybackslash}X @{}}
 \toprule
-\textbf{File Name} & \textbf{Dtype} & \textbf{Shape} & \textbf{Disk Size} & \textbf{Contents} \\
+\textbf{File} & \textbf{Type} & \textbf{Shape} & \textbf{Size} & \textbf{What is inside} \\
 \midrule
-\texttt{rot\_codebook.f32} & \texttt{float32} & ---                & $81,924\text{ B}$     & PCA rotation matrix, global \texttt{int8} centroid scale, and $16\times 256\times 4$ PQ codebook. \\
-\texttt{super.i8}          & \texttt{int8}    & $(256, 64)$        & $16,384\text{ B}$     & Quantized Level-1 super-centroids. \\
-\texttt{child.i8}          & \texttt{int8}+meta& $(256, 128, \dots)$& $2,621,440\text{ B}$  & Child centroids, list start offsets, and list lengths. \\
-\texttt{codes.u8}          & \texttt{uint8}   & $(20000000, 16)$   & $320,000,000\text{ B}$ & Contiguous $16\text{ B}$ residual PQ codes grouped by list. \\
-\texttt{ids.u32}           & \texttt{uint32}  & $(20000000,)$      & $80,000,000\text{ B}$ & Parallel $4\text{ B}$ row IDs matching \texttt{codes.u8}. \\
+\texttt{rot\_codebook.f32} & \texttt{float32} & --- & $81,924\text{ B}$ & $64\times 64$ PCA rotation matrix ($16\text{ KB}$), 1 global \texttt{int8} centroid scale ($4\text{ B}$), and $16\times 256\times 4$ PQ codebook ($64\text{ KB}$). \\
+\texttt{super.i8} & \texttt{int8} & $(256, 64)$ & $16,384\text{ B}$ & Quantized Level-1 super-centroids. \\
+\texttt{child.i8} & \texttt{int8}+int & $(256, 128, \dots)$ & $2.62\text{ MB}$ & Grouped by super-cluster: 128 quantized child centroids plus the start offset and length of each child list. \\
+\texttt{codes.u8} & \texttt{uint8} & $(20000000, 16)$ & $320\text{ MB}$ & 16-byte residual PQ codes stored contiguously list by list. \\
+\texttt{ids.u32} & \texttt{uint32} & $(20000000,)$ & $80\text{ MB}$ & 4-byte row IDs stored in the exact same order as \texttt{codes.u8}. \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-The entire index takes about $\mathbf{402.7\text{ MB}}$ on disk, which is less than $8\%$ of the raw database size.
+The total index size on disk is about 402.7 MB (around 8\% of the 5.12 GB database file), which is small enough to upload to Google Drive easily.
 
-% ============================================================================
 \section{Index Building}
-% ============================================================================
-Since the 200 MB memory limit only applies to retrieval, we wrote our index builder as an offline script. We use a larger training sample ($3\text{M}$ rows) and process the dataset in large streaming chunks to ensure high clustering accuracy.
+Because the 200 MB RAM limit only applies to \texttt{retrieve\_one()}, we run the index build as a separate offline script. We implemented two different build setups (described in Section~\ref{sec:exp}): a smaller 120 MB RAM build for fast testing and a full 2 GB RAM build for our final index files.
 
-% ============================================================================
-\section{Retrieval}
-% ============================================================================
-Inside \texttt{retrieve\_one(self, query, n\_probe, top\_k=10)}, every file read happens on demand:
+\section{Retrieval Steps and Cost Estimate}
+When \texttt{retrieve\_one(self, query, n\_probe, top\_k=10)} is called, it does the following from scratch:
 \begin{enumerate}
-    \item Normalize the query vector and rotate it using the PCA matrix from \texttt{rot\_codebook.f32}.
-    \item Read \texttt{super.i8}, score against the rotated query, and pick the top $c$ super-clusters. Seek into \\texttt{child.i8} to score their child centroids and retrieve list offsets.
-    \item Build the shared $16 \times 256$ residual lookup table from the codebook loaded in memory.
-    \item Scan the $P$ selected child lists in \\texttt{codes.u8} ($16\text{ B}$ per code) and compute approximate scores.
-    \item Take the top $R$ candidates, fetch their $4\text{ byte}$ row IDs from \texttt{ids.u32}, sort them, read their raw vectors from the database file via \texttt{os.pread}, compute exact cosine similarities, and return the top 10.
+    \item Normalize the query vector $\mathbf{q}$, read \texttt{rot\_codebook.f32} ($81,924\text{ B}$), and multiply $\mathbf{q}$ by the $64 \times 64$ PCA matrix.
+    \item Read \texttt{super.i8} ($16,384\text{ B}$), compute dot products with the rotated query, and keep the best $c$ super-clusters. Seek to those $c$ blocks in \texttt{child.i8}, score their $128 \times c$ child centroids, and pick the best $P = \texttt{n\_probe}$ child lists.
+    \item Build the $16 \times 256$ lookup table of partial dot products between the 16 query slices and the 256 codewords in each subspace (this takes the same number of operations as 256 full vector comparisons).
+    \item For each of the $P$ child lists, seek to its offset in \texttt{codes.u8} and read its 16-byte codes. A candidate's score is its child centroid dot product plus the sum of 16 table lookups.
+    \item Keep the top $R$ candidate positions across all scanned lists. Seek to those $R$ positions in \texttt{ids.u32} ($R \times 4\text{ B}$) to get their actual database row IDs. Sort the $R$ row IDs from smallest to largest, read the raw 256-byte vectors from \texttt{self.db\_path} using \texttt{os.pread}, compute exact cosine similarity, and return the top 10 using \texttt{np.lexsort((ids, -scores))} so ties go to the lowest row ID.
 \end{enumerate}
 
-% ============================================================================
-\section{The Tunable Parameter}
-% ============================================================================
-Our tunable parameter is \texttt{n\_probe} ($P$), which controls how many child lists we scan. To keep it as a single integer, we tie our coarse search width $c$ and re-rank depth $R$ directly to $P$:
-\begin{equation}
-    c(P) = \max\!\bigl(6,\; \min(256, \lfloor P / 4 \rfloor)\bigr), \qquad R(P) = \max(100,\; 4P).
-\end{equation}
-For our $32,768$-list layout, we sweep \texttt{n\_probe} across values like $\{16, 32, 80, 200, 500, 1400, 3600\}$ during Phase 0 to hit our recall targets reliably.
+As a quick cost check for scanning 1\% of the database ($200,000$ candidates) with $R = 300$:
+\begin{itemize}
+    \item With \textbf{single-level \texttt{float32} centroids} ($K = 4,096$, separated IDs): $\text{bytes\_read}$ is about $4.4\text{M}$ ($1.05\text{M}$ for centroids, $65\text{ KB}$ codebook, $3.2\text{M}$ for 200k 16B codes, $1.2\text{ KB}$ for 300 IDs, and $77\text{ KB}$ for 300 raw rows). $\text{dist\_bytes}$ is $(4,096 + 256 + 300) \times 256 + 200,000 \times 16 \approx 4.39\text{M}$. Total cost comes out to about $\mathbf{6.1\text{M}}$ units ($\approx 67.9$ on the $10\log_{10}$ scale).
+    \item With \textbf{two-level \texttt{int8} centroids} ($256 \times 128$ layout, probing $c = 12$ supers and $P = 328$ child lists $\approx 200\text{k}$ candidates): the centroid scan drops from $1.46\text{M}$ units down to under $0.2\text{M}$ units, bringing total cost for 200k candidates down to about $\mathbf{4.7\text{M}\text{--}5.1\text{M}}$ units.
+\end{itemize}
 
-% ============================================================================
+\section{The Tunable Parameter}
+Our second parameter in \texttt{retrieve\_one()} is \texttt{n\_probe} ($P$), which is the number of child lists we scan. Since we can only pass one integer knob, we compute the number of super-clusters $c$ and the re-rank shortlist size $R$ directly from $P$:
+\[
+    c = \max(6, \min(256, \lfloor P / 4 \rfloor)), \qquad R = \max(100, 4P)
+\]
+Tying $c$ to $P$ is important because if a true neighbour sits in a child cluster whose parent super-cluster wasn't opened, we can never find it; letting $c$ grow with $P$ avoids that problem at high recall. Also, the range of \texttt{n\_probe} depends on how many lists $K$ we have: for $K = 4,096$ lists (about 4,900 vectors each), values from $4$ to $256$ are reasonable, whereas for $K = 32,768$ lists (about 610 vectors each), our starting range stretches from $4$ up to $4,096$. We will use the Phase 0 run to pick the final 7 numbers.
+
 \section{Cost Accounting}
-% ============================================================================
-Table~\ref{tab:accounting} shows what we count for \texttt{bytes\_read} and \texttt{dist\_bytes} in each step. We tested our implementation by wrapping \texttt{open()} and \texttt{os.pread()} in unit tests to verify that every requested byte matches our returned counters exactly.
+Table~\ref{tab:accounting} lists how we count \texttt{bytes\_read} and \texttt{dist\_bytes} for every operation inside \texttt{retrieve\_one()}. To make sure we don't accidentally under-count any file read, we wrote a small test wrapper around \texttt{open()} and \texttt{os.pread()} that records every byte requested from the OS and checks that the sum matches the \texttt{bytes\_read} value returned by \texttt{retrieve\_one()}.
 
 \begin{table}[h!]
 \centering
-\caption{Per-query cost accounting across retrieval stages.}
+\small
+\caption{Cost accounting per query inside \texttt{retrieve\_one()}.}
 \label{tab:accounting}
 \begin{tabularx}{\linewidth}{@{}
   >{\raggedright\arraybackslash}p{3.1cm}
@@ -135,34 +102,64 @@ Table~\ref{tab:accounting} shows what we count for \texttt{bytes\_read} and \tex
   >{\raggedleft\arraybackslash}p{1.6cm}
   >{\raggedleft\arraybackslash}X@{}}
 \toprule
-\textbf{Stage} & \textbf{Vector Dtype} & \textbf{\texttt{bytes\_read}} & \textbf{\texttt{dist\_comps}} & \textbf{Bytes/Comp} & \textbf{\texttt{dist\_bytes}} \\
+\textbf{Step} & \textbf{Data Type} & \textbf{\texttt{bytes\_read}} & \textbf{\texttt{dist\_comps}} & \textbf{Bytes/Comp} & \textbf{\texttt{dist\_bytes}} \\
 \midrule
-PCA rotation          & \texttt{float32} ($64\times 64$)          & $16,384$                 & $64$          & $256$ & $16,384$ \\
-Super centroids       & \texttt{int8} ($64\text{D}$)              & $256 \times 64$          & $256$         & $64$  & $16,384$ \\
-Child centroids ($c$) & \texttt{int8} ($64\text{D}$)              & $c \times 128 \times 76$ & $c \times 128$ & $64$ & $c \times 8,192$ \\
-PQ Codebook \& LUT    & \texttt{float32} ($16\times 256\times 4$) & $65,540$                 & $256$         & $256$ & $65,536$ \\
-PQ code scan          & \texttt{uint8} ($16\text{B}$ code)        & $N_{\text{cand}} \times 16$ & $N_{\text{cand}}$ & $16$ & $N_{\text{cand}} \times 16$ \\
-Shortlist ID reads    & \texttt{uint32} ($4\text{B}$ row ID)      & $R \times 4$             & $0$           & $0$   & $0$ \\
-Exact re-ranking      & \texttt{float32} ($64\text{D}$ raw row)   & $R \times 256$           & $R$           & $256$ & $R \times 256$ \\
+PCA rotation & \texttt{float32} ($64\times 64$) & $16,384$ & $64$ & $256$ & $16,384$ \\
+Super centroids & \texttt{int8} ($64\text{D}$) & $256 \times 64$ & $256$ & $64$ & $16,384$ \\
+Child centroids ($c$) & \texttt{int8} ($64\text{D}$) + meta & $c \times 128 \times 76$ & $c \times 128$ & $64$ & $c \times 8,192$ \\
+Codebook \& LUT & \texttt{float32} ($16\times 256\times 4$) & $65,540$ & $256$ & $256$ & $65,536$ \\
+PQ code scan & \texttt{uint8} ($16\text{B}$ code) & $N_{\text{cand}} \times 16$ & $N_{\text{cand}}$ & $16$ & $N_{\text{cand}} \times 16$ \\
+Shortlist IDs & \texttt{uint32} ($4\text{B}$ ID) & $R \times 4$ & $0$ & $0$ & $0$ \\
+Exact re-rank & \texttt{float32} ($64\text{D}$ row) & $R \times 256$ & $R$ & $256$ & $R \times 256$ \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-% ============================================================================
-\section{Experiments and Design Trade-offs}
-\label{sec:experiments}
-% ============================================================================
-We compared two main index building approaches during our design phase:
+\section{Experiments and Build Configurations}
+\label{sec:exp}
+We implemented two concrete versions of our IVF-PQ build pipeline:
 
-\subsection{Experiment 1: Baseline Two-Level IVF-PQ ($\approx 120\text{ MB}$ Build RAM)}
-Our first approach used $16,384$ lists ($128 \times 128$ \texttt{float32} centroids) built from a small $200,000$-row random sample. While it built quickly in under 120 MB of RAM, it suffered from higher quantization error because we didn't use a PCA rotation, and single-parent centroid assignment led to boundary misses.
+\subsection{Configuration 1: Initial 16k-List Build ($\approx 120\text{ MB}$ Build RAM)}
+In our first implementation, we used $16,384$ lists ($128$ coarse $\times 128$ fine \texttt{float32} centroids, around 1,220 vectors per list) trained on a $200,000$-row random sample ($51.2\text{ MB}$). We trained the 16 PQ codebooks directly on the unrotated normalized vectors, and when assigning the 20M database rows in $50,000$-row chunks, we only checked the single nearest coarse centroid for each vector. While this built quickly in under 120 MB of RAM, we noticed two issues: vectors near the border between two coarse cells often got placed into the wrong child list, and without a rotation, PQ lost more accuracy and needed a larger $R$ at high recall.
 
-\subsection{Experiment 2: Variance-Balanced Residual IVF-PQ ($\approx 2\text{ GB}$ Build RAM)}
-To improve recall, our final build pipeline uses a $3\text{M}$-row random sample to compute a PCA rotation matrix, builds $32,768$ child lists under $256$ super-clusters, quantizes centroids to \texttt{int8}, and uses a multi-parent assignment rule (checking the 3 nearest super-clusters for each vector) when populating the database. We also compute residuals against dequantized child centroids and store codes and IDs separately. Although building this index requires about 2 GB of RAM, it runs completely offline, and retrieval memory remains tiny.
+\subsection{Configuration 2: 32k-List Rotated Residual Build ($\approx 2\text{ GB}$ Build RAM)}
+Since the 200 MB memory limit only applies to retrieval, our second pipeline uses about 2 GB of RAM during the offline build to fix the baseline's accuracy issues:
+\begin{enumerate}
+    \item \textbf{Random Sampling:} Pick 3,000,000 random rows (~768 MB) evenly across the whole file and normalize them. Because the raw dataset is sorted alphabetically, taking rows from just the beginning of the file would bias the clusters.
+    \item \textbf{PCA Rotation:} Run PCA on the sample and reorder the 64 dimensions so that all 16 four-dimensional PQ slices get a balanced share of the variance.
+    \item \textbf{Two-Level Clustering:} Run K-means on the rotated sample to create 256 coarse super-clusters, and then run K-means inside each super-cluster to get 128 child clusters. This gives $32,768$ fine lists (averaging about 610 vectors per list). All centroids are then quantized to \texttt{int8}.
+    \item \textbf{Assigning all 20M Rows:} Process the full database in 200,000-row chunks (~51 MB). For each vector, find its 3 closest super-clusters and then pick the closest child among their 384 children. Checking 3 super-clusters instead of 1 prevents vectors near cluster borders from being put into the wrong list.
+    \item \textbf{PQ Training and Encoding:} Using a 1M-row subsample, subtract each vector's dequantized child centroid to get its residual, and train 16 K-means codebooks (256 codewords each). Then compress all 20M residuals into 16-byte PQ codes.
+    \item \textbf{Writing to Disk:} Sort the results by child list ID so each list is stored contiguously. Write the 16-byte codes to \texttt{codes.u8}, the matching 4-byte row IDs to \texttt{ids.u32}, and the child centroids plus list offsets to \texttt{child.i8}.
+\end{enumerate}
 
-% ============================================================================
-\section{Memory Compliance}
-% ============================================================================
-During retrieval, \texttt{retrieve\_one()} only allocates temporary local variables that get garbage-collected immediately. Reading rotation matrices, super-centroids, and fine centroid blocks takes less than $1.5\text{ MB}$. Streaming candidate lists and holding our top-$R$ shortlist keeps active storage under $1\text{ MB}$, and fetching up to $4,000$ raw vectors for exact re-ranking takes about $1\text{ MB}$. In total, peak retrieval memory stays under $10\text{ MB}$, which is well below the $200\text{ MB}$ ceiling.
+\section{Memory and Rule Compliance}
+The structures held in memory during a single query are small. We bound memory by consuming inverted lists in groups rather than loading everything at once, and by reading the raw database file with explicit seeks (\texttt{os.pread}) rather than slicing a huge array.
+
+In our \textbf{first setup (16k lists)}, at \texttt{n\_probe} $= 896$ ($\approx 1.09\text{M}$ candidates, $R = 5,376$), the centroids, codebook, and LUT take under 0.2 MB, the candidate IDs and scores take about 8.7 MB, the $R$ raw vectors take 1.4 MB, and temporary sort buffers take under 4 MB, keeping working memory under \textbf{15 MB}.
+
+For our \textbf{second setup (32k lists)}, the numbers in Table~\ref{tab:mem} are upper bounds at the widest planned setting (\texttt{n\_probe} $= 4,096$, $R$ up to $20,000$), before counting the base Python and NumPy interpreter memory (which the evaluator measures and which is the same for any solution).
+
+\begin{table}[h!]
+\centering
+\small
+\caption{Upper-bound working memory during one query at \texttt{n\_probe} $= 4,096$.}
+\label{tab:mem}
+\begin{tabularx}{\linewidth}{@{} >{\raggedright\arraybackslash}X r @{}}
+\toprule
+\textbf{Item} & \textbf{Size} \\
+\midrule
+Rotation matrix, centroid files (super 18 KB, children of up to 256 supers: 2.4 MB), codebook, table & about 2.5 MB \\
+One group of up to 200,000 code rows (16 B each) plus its scores & about 4 MB \\
+Running best-$R$ set ($R$ up to 20,000): scores and positions & under 0.5 MB \\
+Shortlisted raw rows ($20,000 \times 256\text{ B}$) & 5 MB \\
+Temporary arrays from \texttt{argpartition} and fancy indexing & under 10 MB \\
+\midrule
+\textbf{Total Working Memory} & \textbf{roughly 25 MB} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Whether at 15 MB or the 25 MB upper bound, the 200 MB limit leaves plenty of headroom even with a 100 MB Python interpreter baseline.
 
 \end{document}
