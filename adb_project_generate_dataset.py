@@ -126,11 +126,14 @@ DEFAULT_MODEL_BATCH_SIZE = 1024
 # ---------------------------------------------------------------------
 # Step 0: download the raw source dump (cached; never re-downloaded)
 # ---------------------------------------------------------------------
-def download_source(compressed_file: str = COMPRESSED_FILE, url: str = SOURCE_URL) -> None:
+def download_source(
+    compressed_file: str = COMPRESSED_FILE, url: str = SOURCE_URL
+) -> None:
     if os.path.exists(compressed_file):
         print(f"[download] {compressed_file} already present, skipping download.")
         return
     import requests
+
     print(f"[download] Downloading {url} ...")
     response = requests.get(url, stream=True)
     total_size = int(response.headers.get("content-length", 0))
@@ -142,8 +145,12 @@ def download_source(compressed_file: str = COMPRESSED_FILE, url: str = SOURCE_UR
             downloaded += len(data)
             if total_size:
                 pct = 100 * downloaded / total_size
-                print(f"\r[download] {downloaded/1e6:,.0f} MB / {total_size/1e6:,.0f} MB "
-                      f"({pct:.1f}%)", end="", flush=True)
+                print(
+                    f"\r[download] {downloaded/1e6:,.0f} MB / {total_size/1e6:,.0f} MB "
+                    f"({pct:.1f}%)",
+                    end="",
+                    flush=True,
+                )
     print("\n[download] complete.")
 
 
@@ -158,10 +165,12 @@ def _is_acceptable_line(line: str) -> bool:
 # Step 1 (train): collect the first TRAIN_SIZE unique, well-formed
 # sentences from the dump, in file order, then sort them.
 # ---------------------------------------------------------------------
-def build_sorted_training_sentences(compressed_file: str = COMPRESSED_FILE,
-                                     output_txt_file: str = SORTED_TRAIN_SENTENCES_FILE,
-                                     max_sentences: int = TRAIN_SIZE,
-                                     oversample_extra: int = 3*10**6) -> None:
+def build_sorted_training_sentences(
+    compressed_file: str = COMPRESSED_FILE,
+    output_txt_file: str = SORTED_TRAIN_SENTENCES_FILE,
+    max_sentences: int = TRAIN_SIZE,
+    oversample_extra: int = 3 * 10**6,
+) -> None:
     """
     Collects max_sentences + oversample_extra unique, well-formed sentences
     (in file order), then sorts and writes ALL of them to output_txt_file.
@@ -181,9 +190,11 @@ def build_sorted_training_sentences(compressed_file: str = COMPRESSED_FILE,
         return
 
     target_pool = max_sentences + oversample_extra
-    print(f"[train-text] Scanning {compressed_file} for {target_pool:,} "
-          f"unique sentences (<= {MAX_SENTENCE_CHARS} chars), "
-          f"{max_sentences:,} required + {oversample_extra:,} oversample ...")
+    print(
+        f"[train-text] Scanning {compressed_file} for {target_pool:,} "
+        f"unique sentences (<= {MAX_SENTENCE_CHARS} chars), "
+        f"{max_sentences:,} required + {oversample_extra:,} oversample ..."
+    )
     unique_sentences = set()
     count = 0
     t0 = time.time()
@@ -197,27 +208,36 @@ def build_sorted_training_sentences(compressed_file: str = COMPRESSED_FILE,
             unique_sentences.add(line)
             count += 1
             if count % 1_000_000 == 0:
-                print(f"[train-text] {count:,} unique sentences so far "
-                      f"({time.time()-t0:.0f}s, line {i:,})")
+                print(
+                    f"[train-text] {count:,} unique sentences so far "
+                    f"({time.time()-t0:.0f}s, line {i:,})"
+                )
             if count >= target_pool:
                 break
 
     if count < max_sentences:
-        print(f"[train-text] WARNING: source only yielded {count:,} unique "
-              f"sentences, fewer than the required {max_sentences:,} "
-              f"(oversample not even included).", file=sys.stderr)
+        print(
+            f"[train-text] WARNING: source only yielded {count:,} unique "
+            f"sentences, fewer than the required {max_sentences:,} "
+            f"(oversample not even included).",
+            file=sys.stderr,
+        )
     elif count < target_pool:
-        print(f"[train-text] NOTE: source yielded {count:,} unique sentences, "
-              f"less than the full {target_pool:,} requested pool "
-              f"(still >= the required {max_sentences:,}).")
+        print(
+            f"[train-text] NOTE: source yielded {count:,} unique sentences, "
+            f"less than the full {target_pool:,} requested pool "
+            f"(still >= the required {max_sentences:,})."
+        )
 
     print(f"[train-text] Sorting {count:,} sentences ...")
     sorted_sentences = sorted(unique_sentences)
     with open(output_txt_file, "w", encoding="utf-8") as fout:
         for sentence in sorted_sentences:
             fout.write(sentence + "\n")
-    print(f"[train-text] Wrote {output_txt_file} ({count:,} candidate sentences; "
-          f"will be trimmed to {max_sentences:,} after embedding)")
+    print(
+        f"[train-text] Wrote {output_txt_file} ({count:,} candidate sentences; "
+        f"will be trimmed to {max_sentences:,} after embedding)"
+    )
 
 
 # ---------------------------------------------------------------------
@@ -226,6 +246,7 @@ def build_sorted_training_sentences(compressed_file: str = COMPRESSED_FILE,
 def _detect_device() -> str:
     try:
         import torch
+
         return "cuda" if torch.cuda.is_available() else "cpu"
     except ImportError:
         return "cpu"
@@ -233,6 +254,7 @@ def _detect_device() -> str:
 
 def _load_model(device: str):
     from sentence_transformers import SentenceTransformer
+
     print(f"[model] Loading {MODEL_NAME} on device={device} ...")
     return SentenceTransformer(MODEL_NAME, device=device)
 
@@ -277,8 +299,14 @@ def _batched(iterable, batch_size):
 # oversized candidate pool (more candidates than target_rows) so that after
 # rejections there are still >= target_rows accepted sentences in total.
 # ---------------------------------------------------------------------
-def _encode_unique_embeddings(sentences, target_rows, model, model_batch_size,
-                               output_memmap_file, existing_embeddings=None):
+def _encode_unique_embeddings(
+    sentences,
+    target_rows,
+    model,
+    model_batch_size,
+    output_memmap_file,
+    existing_embeddings=None,
+):
     """
     Encodes `sentences` (any iterable of already text-unique strings --
     a list, or a generator streaming from disk -- assumed to yield more
@@ -297,6 +325,7 @@ def _encode_unique_embeddings(sentences, target_rows, model, model_batch_size,
     embeddings to also check against, used when building a test set that
     must avoid the training embeddings).
     """
+
     def _hash_row(emb_bytes):
         return hashlib.blake2b(emb_bytes, digest_size=16).digest()
 
@@ -307,8 +336,9 @@ def _encode_unique_embeddings(sentences, target_rows, model, model_batch_size,
 
     # The output file is created and written to here, row by row, instead of
     # building a giant array in RAM first.
-    mm = np.memmap(output_memmap_file, dtype=np.float32, mode="w+",
-                   shape=(target_rows, DIMENSION))
+    mm = np.memmap(
+        output_memmap_file, dtype=np.float32, mode="w+", shape=(target_rows, DIMENSION)
+    )
 
     kept_sentences = []
     total_scanned = 0
@@ -318,8 +348,12 @@ def _encode_unique_embeddings(sentences, target_rows, model, model_batch_size,
             break
         total_scanned += len(batch_sents)
 
-        embeddings = model.encode(batch_sents, convert_to_numpy=True,
-                                  batch_size=model_batch_size, show_progress_bar=False)
+        embeddings = model.encode(
+            batch_sents,
+            convert_to_numpy=True,
+            batch_size=model_batch_size,
+            show_progress_bar=False,
+        )
         embeddings = embeddings.astype(np.float32)
 
         for sent, emb in zip(batch_sents, embeddings):
@@ -378,11 +412,13 @@ def _encode_unique_embeddings(sentences, target_rows, model, model_batch_size,
 # the oversample buffer exists so the output is always exactly the right
 # size even if a few do occur.
 # ---------------------------------------------------------------------
-def build_training_embeddings(sentences_file: str = SORTED_TRAIN_SENTENCES_FILE,
-                               output_memmap_file: str = TRAIN_EMBEDDINGS_FILE,
-                               target_rows: int = TRAIN_SIZE,
-                               model_batch_size: int = DEFAULT_MODEL_BATCH_SIZE,
-                               device: str = None) -> None:
+def build_training_embeddings(
+    sentences_file: str = SORTED_TRAIN_SENTENCES_FILE,
+    output_memmap_file: str = TRAIN_EMBEDDINGS_FILE,
+    target_rows: int = TRAIN_SIZE,
+    model_batch_size: int = DEFAULT_MODEL_BATCH_SIZE,
+    device: str = None,
+) -> None:
     if os.path.exists(output_memmap_file):
         print(f"[train-embed] {output_memmap_file} already present, skipping.")
         return
@@ -395,9 +431,11 @@ def build_training_embeddings(sentences_file: str = SORTED_TRAIN_SENTENCES_FILE,
     with open(sentences_file, "r", encoding="utf-8") as f:
         total_candidates = sum(1 for _ in f)
 
-    print(f"[train-embed] Embedding {total_candidates:,} candidate sentences "
-          f"-> target {target_rows:,} rows, device={device}, "
-          f"model_batch_size={model_batch_size}")
+    print(
+        f"[train-embed] Embedding {total_candidates:,} candidate sentences "
+        f"-> target {target_rows:,} rows, device={device}, "
+        f"model_batch_size={model_batch_size}"
+    )
 
     def _stream_sentences():
         with open(sentences_file, "r", encoding="utf-8") as f:
@@ -409,7 +447,10 @@ def build_training_embeddings(sentences_file: str = SORTED_TRAIN_SENTENCES_FILE,
     # DIMENSION) array is ever held in RAM here, and the candidate sentences
     # themselves are streamed off disk rather than held as one big list.
     kept_sentences = _encode_unique_embeddings(
-        _stream_sentences(), target_rows, model, model_batch_size,
+        _stream_sentences(),
+        target_rows,
+        model,
+        model_batch_size,
         output_memmap_file,
     )
 
@@ -423,18 +464,27 @@ def build_training_embeddings(sentences_file: str = SORTED_TRAIN_SENTENCES_FILE,
         for s in kept_sentences:
             fout.write(s + "\n")
 
-    print(f"[train-embed] Wrote {output_memmap_file} "
-          f"({target_rows:,} x {DIMENSION} float32)")
+    print(
+        f"[train-embed] Wrote {output_memmap_file} "
+        f"({target_rows:,} x {DIMENSION} float32)"
+    )
 
 
 # ---------------------------------------------------------------------
 # generate-test: build a held-out test set.
 # ---------------------------------------------------------------------
-def build_test_set(compressed_file: str, seed: int, start: int, size: int,
-                    train_sentences_file: str, train_embeddings_file: str,
-                    model_batch_size: int, device: str,
-                    exclude_existing_test_files=None,
-                    oversample_factor: float = 3.0) -> None:
+def build_test_set(
+    compressed_file: str,
+    seed: int,
+    start: int,
+    size: int,
+    train_sentences_file: str,
+    train_embeddings_file: str,
+    model_batch_size: int,
+    device: str,
+    exclude_existing_test_files=None,
+    oversample_factor: float = 3.0,
+) -> None:
     test_txt_file = f"test_{seed}_{size}.txt"
     test_emb_file = f"test_{seed}_{size}_emb_64.dat"
     if os.path.exists(test_txt_file) and os.path.exists(test_emb_file):
@@ -443,27 +493,33 @@ def build_test_set(compressed_file: str, seed: int, start: int, size: int,
 
     # --- load exclusion sets: training sentence text + training embeddings ---
     print("[test] Loading training set for exclusion checks ...")
-    excluded_sentences = set()
+    excluded_hashes = set()
     with open(train_sentences_file, "r", encoding="utf-8") as f:
         for line in f:
-            excluded_sentences.add(line.rstrip("\n"))
+            excluded_hashes.add(hash(line.rstrip("\n")))
 
     train_row_count = os.path.getsize(train_embeddings_file) // (DIMENSION * 4)
-    train_embeddings = np.memmap(train_embeddings_file, dtype=np.float32, mode="r",
-                                 shape=(train_row_count, DIMENSION))
+    train_embeddings = np.memmap(
+        train_embeddings_file,
+        dtype=np.float32,
+        mode="r",
+        shape=(train_row_count, DIMENSION),
+    )
 
-    for extra_txt, extra_emb in (exclude_existing_test_files or []):
+    for extra_txt, extra_emb in exclude_existing_test_files or []:
         with open(extra_txt, "r", encoding="utf-8") as f:
             for line in f:
-                excluded_sentences.add(line.rstrip("\n"))
+                excluded_hashes.add(hash(line.rstrip("\n")))
 
     # --- walk the source pool starting at unique-sentence index `start`,
     #     with a 10% random draw per candidate, seeded deterministically ---
-    print(f"[test] Scanning {compressed_file} from unique-sentence index {start:,}, "
-          f"seed={seed}, target size={size:,} ...")
+    print(
+        f"[test] Scanning {compressed_file} from unique-sentence index {start:,}, "
+        f"seed={seed}, target size={size:,} ..."
+    )
     rng = np.random.default_rng(seed)
 
-    seen_text_this_pass = set()
+    seen_hashes_this_pass = set()
     unique_index = -1
     candidate_pool = []
     target_pool_size = max(size * oversample_factor, size + 50)  # small safety margin
@@ -473,15 +529,23 @@ def build_test_set(compressed_file: str, seed: int, start: int, size: int,
             line = line.strip()
             if not _is_acceptable_line(line):
                 continue
-            if line in seen_text_this_pass:
+                
+            line_hash = hash(line)
+            if line_hash in seen_hashes_this_pass:
                 continue
-            seen_text_this_pass.add(line)
+                
+            seen_hashes_this_pass.add(line_hash)
             unique_index += 1
+
+            if unique_index % 100_000 == 0:
+                print(
+                    f"[test] Fast-forwarding: {unique_index:,} unique sentences seen..."
+                )
 
             if unique_index < start:
                 continue  # positional gap before test sampling begins
 
-            if line in excluded_sentences:
+            if line_hash in excluded_hashes:
                 continue  # exact text collision with train (or prior test) set
 
             if rng.random() >= 0.10:
@@ -501,12 +565,19 @@ def build_test_set(compressed_file: str, seed: int, start: int, size: int,
     device = device or _detect_device()
     model = _load_model(device)
 
-    print(f"[test] Embedding {len(candidate_pool):,} candidates sequentially -> target {size:,} rows")
+    print(
+        f"[test] Embedding {len(candidate_pool):,} candidates sequentially -> target {size:,} rows"
+    )
+    
     # Written straight to test_emb_file as rows are accepted -- no full
     # (size x DIMENSION) array is built in RAM here.
     kept_sentences = _encode_unique_embeddings(
-        candidate_pool, size, model, model_batch_size,
-        test_emb_file, existing_embeddings=train_embeddings,
+        candidate_pool,
+        size,
+        model,
+        model_batch_size,
+        test_emb_file,
+        existing_embeddings=train_embeddings,
     )
 
     with open(test_txt_file, "w", encoding="utf-8") as fout:
@@ -514,36 +585,67 @@ def build_test_set(compressed_file: str, seed: int, start: int, size: int,
             fout.write(s + "\n")
     print(f"[test] Wrote {test_txt_file} and {test_emb_file}")
 
-
 # ---------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------
 def main():
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--generate-train", action="store_true",
-                        help="Build the 20M-sentence training set + embeddings.")
-    parser.add_argument("--generate-test", action="store_true",
-                        help="Build a held-out test set (requires the training set "
-                             "to already exist on disk, or --generate-train also set).")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--generate-train",
+        action="store_true",
+        help="Build the 20M-sentence training set + embeddings.",
+    )
+    parser.add_argument(
+        "--generate-test",
+        action="store_true",
+        help="Build a held-out test set (requires the training set "
+        "to already exist on disk, or --generate-train also set).",
+    )
 
-    parser.add_argument("--test-seed", type=int, default=5,
-                        help="Random seed for test-set sampling (required with --generate-test).")
-    parser.add_argument("--test-start", type=int, default=30_000_000,
-                        help="Unique-sentence index to start test sampling from "
-                             "(default 30,000,000, i.e. 10M past the 20M training rows).")
-    parser.add_argument("--test-size", type=int, default=500,
-                        help="Number of test sentences to generate (default 500).")
+    parser.add_argument(
+        "--test-seed",
+        type=int,
+        default=5,
+        help="Random seed for test-set sampling (required with --generate-test).",
+    )
+    parser.add_argument(
+        "--test-start",
+        type=int,
+        default=30_000_000,
+        help="Unique-sentence index to start test sampling from "
+        "(default 30,000,000, i.e. 10M past the 20M training rows).",
+    )
+    parser.add_argument(
+        "--test-size",
+        type=int,
+        default=500,
+        help="Number of test sentences to generate (default 500).",
+    )
 
-    parser.add_argument("--model-batch-size", type=int, default=DEFAULT_MODEL_BATCH_SIZE,
-                        help=f"SentenceTransformer.encode batch size (default {DEFAULT_MODEL_BATCH_SIZE}).")
-    parser.add_argument("--device", type=str, default=None, choices=["cpu", "cuda"],
-                        help="Force device; default auto-detects CUDA, else CPU.")
+    parser.add_argument(
+        "--model-batch-size",
+        type=int,
+        default=DEFAULT_MODEL_BATCH_SIZE,
+        help=f"SentenceTransformer.encode batch size (default {DEFAULT_MODEL_BATCH_SIZE}).",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        choices=["cpu", "cuda"],
+        help="Force device; default auto-detects CUDA, else CPU.",
+    )
 
     parser.add_argument("--source-url", type=str, default=SOURCE_URL)
     parser.add_argument("--compressed-file", type=str, default=COMPRESSED_FILE)
-    parser.add_argument("--train-sentences-file", type=str, default=SORTED_TRAIN_SENTENCES_FILE)
-    parser.add_argument("--train-embeddings-file", type=str, default=TRAIN_EMBEDDINGS_FILE)
+    parser.add_argument(
+        "--train-sentences-file", type=str, default=SORTED_TRAIN_SENTENCES_FILE
+    )
+    parser.add_argument(
+        "--train-embeddings-file", type=str, default=TRAIN_EMBEDDINGS_FILE
+    )
 
     args = parser.parse_args()
 
@@ -556,23 +658,35 @@ def main():
         download_source(args.compressed_file, args.source_url)
 
     if args.generate_train:
-        build_sorted_training_sentences(args.compressed_file, args.train_sentences_file, TRAIN_SIZE)
+        build_sorted_training_sentences(
+            args.compressed_file, args.train_sentences_file, TRAIN_SIZE
+        )
         build_training_embeddings(
-            args.train_sentences_file, args.train_embeddings_file, TRAIN_SIZE,
-            model_batch_size=args.model_batch_size, device=args.device,
+            args.train_sentences_file,
+            args.train_embeddings_file,
+            TRAIN_SIZE,
+            model_batch_size=args.model_batch_size,
+            device=args.device,
         )
 
     if args.generate_test:
-        if not os.path.exists(args.train_sentences_file) or not os.path.exists(args.train_embeddings_file):
+        if not os.path.exists(args.train_sentences_file) or not os.path.exists(
+            args.train_embeddings_file
+        ):
             parser.error(
                 "--generate-test needs the training set on disk "
                 f"({args.train_sentences_file}, {args.train_embeddings_file}); "
                 "pass --generate-train too, or generate it first."
             )
         build_test_set(
-            args.compressed_file, args.test_seed, args.test_start, args.test_size,
-            args.train_sentences_file, args.train_embeddings_file,
-            model_batch_size=args.model_batch_size, device=args.device,
+            args.compressed_file,
+            args.test_seed,
+            args.test_start,
+            args.test_size,
+            args.train_sentences_file,
+            args.train_embeddings_file,
+            model_batch_size=args.model_batch_size,
+            device=args.device,
         )
 
     print("Done.")
