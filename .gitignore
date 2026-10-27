@@ -1,1 +1,7 @@
 .dide
+
+# Downloaded and generated dataset files
+*.gz
+*.dat
+OpenSubtitles_en_20M_sorted.txt
+test_*_*.txt
