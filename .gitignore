@@ -2,7 +2,7 @@
 
 # Downloaded and generated dataset files
 *.gz
-*.dat
+*.dat*
 OpenSubtitles_en_*
 test_*_*.txt
 __pycache__/**

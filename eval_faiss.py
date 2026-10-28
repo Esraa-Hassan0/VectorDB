@@ -147,6 +147,9 @@ if __name__ == "__main__":
     recall = len(intersection) / 10.0
     cost = bytes_read + 100 * (dist_bytes / 256)
 
+    # Grading scale: v = 10 * log10(cost).
+    score = 10.0 * np.log10(max(cost, 1e-12))
+
     print("\n" + "=" * 55)
     print(" EVALUATION RESULTS")
     print("=" * 55)
@@ -154,4 +157,5 @@ if __name__ == "__main__":
     print(f" Recall@10  : {recall:.2f} ({len(intersection)}/10 exact matches)")
     print(f" Custom Speed : {pred_time:.4f} sec (vs Faiss {faiss_time:.2f} sec)")
     print(f" Total Cost : {cost:,.2f} units")
+    print(f" Score (v)  : {score:.4f}  [10*log10(cost)]")
     print("=" * 55)
