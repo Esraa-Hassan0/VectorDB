@@ -24,6 +24,11 @@ from .config import (
 from .progress import step_logger
 from .storage import open_binary, pread
 
+# Rows of PQ codes read and scored per chunk during the scan. Bounds transient
+# RAM (chunk * 16 B codes plus a small float32 score buffer) regardless of how
+# large an individual inverted list is.
+SCAN_CHUNK_ROWS = 200_000
+
 
 def _read_bundle(path: str):
     """Read the rotation matrix, int8 scale and PQ codebook in one pass.
@@ -55,7 +60,12 @@ def _infer_layout(db, n_probe: int):
     K2 = K_total // K1
 
     # c = number of super clusters scanned (coarse level)
-    # R = shortlist size kept for exact re-ranking
+    # R = shortlist size kept for exact re-ranking.
+    #
+    # Each extra shortlist row costs only ~260 B of reads plus 100 cost units,
+    # while giving the exact math a wider net to recover true neighbours that
+    # the lossy PQ score ranked too low. Tying R to n_probe widens the net on
+    # high-recall probes; raise the floor here to widen it at every n_probe.
     c = min(K1, max(6, n_probe // 4))
     R = max(100, 4 * n_probe)
     return K1, K2, c, R
@@ -100,7 +110,9 @@ def retrieve_one(
         super_buf = f.read(K1 * SUPER_CENTROID_BYTES)
     super_i8 = np.frombuffer(super_buf, dtype=np.int8).reshape(K1, DIMENSION)
     bytes_read += K1 * SUPER_CENTROID_BYTES
-    super_scores = (super_i8 @ q_rot) * i8_scale  # dequantize then dot
+    # int8 centroids were stored as round(c * i8_scale), so dequantizing is
+    # a division by i8_scale (not a multiplication).
+    super_scores = (super_i8 @ q_rot) / i8_scale
     dist_bytes += K1 * DIMENSION  # K1 comparisons in the rotated space
 
     # Keep the c best supers (argpartition is O(n) vs sort's O(n log n)).
@@ -122,7 +134,7 @@ def retrieve_one(
             bytes_read += len(buf)
             c_meta = np.frombuffer(buf, dtype=CHILD_DTYPE)
 
-            c_scores_list.append((c_meta["centroid"] @ q_rot) * i8_scale)
+            c_scores_list.append((c_meta["centroid"] @ q_rot) / i8_scale)
             dist_bytes += K2 * DIMENSION  # K2 child comparisons per super
 
             c_offsets_list.append(c_meta["offset"])
@@ -157,9 +169,11 @@ def retrieve_one(
     log("Step 4/7: built 16x256 PQ lookup table")
 
     # 5. PQ Code Scan
-    cand_scores_list = []
-    cand_idx_list = []  # absolute row positions in ids.u32
-
+    # Score candidates in bounded chunks and merge each chunk into a running
+    # top-R set. This keeps transient RAM flat even if one inverted list is
+    # pathologically large (a bad build can leave a single list holding
+    # millions of rows), instead of materialising every candidate at once.
+    #
     # Sort lists by offset to optimize disk reads (codes/ids are
     # cluster-sorted, so ascending offsets = sequential I/O).
     sort_lists = np.argsort(probed_offsets)
@@ -167,41 +181,69 @@ def retrieve_one(
     probed_lengths = probed_lengths[sort_lists]
     probed_basescores = probed_basescores[sort_lists]
 
-    sub_idx = np.arange(M_SUBSPACES)
+    best_scores = np.empty(0, dtype=np.float32)
+    best_idx = np.empty(0, dtype=np.int64)
+    scanned = 0
+
     fd_codes = os.open(db.codes_path, os.O_RDONLY)
     try:
         for off, length, base_score in zip(
             probed_offsets, probed_lengths, probed_basescores
         ):
+            length = int(length)
             if length == 0:
                 continue  # empty cluster: nothing to scan
-            buf = pread(fd_codes, int(length) * PQ_CODE_BYTES, int(off) * PQ_CODE_BYTES)
-            bytes_read += len(buf)
-            codes = np.frombuffer(buf, dtype=np.uint8).reshape(length, M_SUBSPACES)
 
-            # Sum the 16 LUT entries per row -> approximate residual score.
-            res_scores = lut[sub_idx, codes].sum(axis=1)
-            dist_bytes += length * M_SUBSPACES
+            pos = int(off)
+            remaining = length
+            while remaining > 0:
+                take = min(SCAN_CHUNK_ROWS, remaining)
+                buf = pread(fd_codes, take * PQ_CODE_BYTES, pos * PQ_CODE_BYTES)
+                bytes_read += len(buf)
+                codes = np.frombuffer(buf, dtype=np.uint8).reshape(take, M_SUBSPACES)
 
-            # Final approximate score = child centroid score + residual score
-            cand_scores_list.append(base_score + res_scores)
-            cand_idx_list.append(np.arange(off, off + length, dtype=np.int64))
+                # Sum the 16 LUT entries per row -> approximate residual score.
+                # Accumulating one subspace at a time avoids the large
+                # (take x 16) float64 temporary that fancy indexing creates.
+                res_scores = np.zeros(take, dtype=np.float32)
+                for m in range(M_SUBSPACES):
+                    res_scores += lut[m, codes[:, m]]
+                dist_bytes += take * M_SUBSPACES
+
+                # Final approximate score = child centroid score + residual.
+                chunk_scores = base_score + res_scores
+                chunk_idx = np.arange(pos, pos + take, dtype=np.int64)
+
+                if best_scores.size:
+                    merged_scores = np.concatenate((best_scores, chunk_scores))
+                    merged_idx = np.concatenate((best_idx, chunk_idx))
+                else:
+                    merged_scores = chunk_scores
+                    merged_idx = chunk_idx
+
+                if merged_scores.size > R:
+                    keep = np.argpartition(-merged_scores, R - 1)[:R]
+                    merged_scores = merged_scores[keep]
+                    merged_idx = merged_idx[keep]
+
+                best_scores = merged_scores
+                best_idx = merged_idx
+                scanned += take
+                pos += take
+                remaining -= take
     finally:
         os.close(fd_codes)
 
-    if not cand_scores_list:
+    if scanned == 0:
         log("Step 5/7: no candidate codes found; returning empty result")
         return [], int(bytes_read), int(dist_bytes)
 
-    all_cand_scores = np.concatenate(cand_scores_list)
-    all_cand_idx = np.concatenate(cand_idx_list)
-    log(f"Step 5/7: scanned PQ codes for {len(all_cand_scores)} candidates")
+    log(f"Step 5/7: scanned PQ codes for {scanned} candidates")
 
     # 6. Fetch Shortlist Row IDs
-    # Keep the R best approximate candidates for exact re-ranking.
-    actual_R = min(R, len(all_cand_scores))
-    top_r_rel = np.argpartition(-all_cand_scores, actual_R - 1)[:actual_R]
-    shortlist_abs_idx = all_cand_idx[top_r_rel]
+    # best_scores/best_idx already hold the R best approximate candidates.
+    actual_R = len(best_scores)
+    shortlist_abs_idx = best_idx
 
     shortlist_abs_idx.sort()  # sort positions to read IDs efficiently
     r_ids = np.empty(actual_R, dtype=np.uint32)
