@@ -21,13 +21,18 @@ from .storage import pread
 
 class VecDB:
     def __init__(
-        self, database_file_path="saved_db.dat", index_file_path=None, new_db=True
+        self,
+        database_file_path="OpenSubtitles_en_20M_emb_64.dat",
+        index_file_path=None,
+        new_db=True,
     ) -> None:
         self.db_path = database_file_path
         # If no separate index path is given, all index sidecar files are
-        # derived from the DB path itself (e.g. saved_db.dat.super.i8).
+        # derived from the DB path itself (e.g. OpenSubtitles_en_20M_emb_64.dat.super.i8).
         base = index_file_path if index_file_path is not None else database_file_path
-
+        base = os.path.join(
+            "generated_index", os.path.basename(base)
+        )  # add to a generated_index dir
         # Sidecar files produced by the build pipeline:
         #   .rot_codebook.f32 -> rotation matrix (64x64) + int8 scale + PQ codebook
         #   .super.i8         -> level-1 (super) centroids, quantized to int8

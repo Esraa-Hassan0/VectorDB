@@ -2,7 +2,7 @@
 vec_db.py -- a disk-based approximate nearest neighbour (ANN) index.
 
 Design in one paragraph: vectors live in a flat fixed-width file
-(`saved_db.dat`). Offline, we build a two-level (super -> child) k-means
+(`OpenSubtitles_en_20M_emb_64.dat`). Offline, we build a two-level (super -> child) k-means
 index over a PCA-rotated copy of the data, quantize the centroids to int8,
 encode every vector's residual with 16-byte residual PQ, and physically
 sort rows by cluster so a query reads contiguous blocks. At query time the

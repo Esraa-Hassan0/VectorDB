@@ -17,6 +17,73 @@ from .config import (
 )
 from .progress import step_logger
 
+# OPQ training limits: the rotation is learned on a capped sample with a few
+# alternations so the build stays in the minutes range on the 20M-row DB.
+OPQ_ITERS = 5
+OPQ_KMEANS_ITERS = 10
+OPQ_SAMPLE_ROWS = 200_000
+
+
+def train_opq(
+    sample_vectors,
+    num_subspaces=16,
+    K=256,
+    opq_iters=10,
+    init_rotation=None,
+    seed=42,
+    kmeans_iters=15,
+):
+    """Learn an orthogonal rotation that aligns the space with PQ subspaces.
+
+    OPQ alternates between two steps:
+
+      1. Quantize the rotated data with one K-entry codebook per subspace.
+      2. Solve the orthogonal Procrustes problem for the rotation that best
+         maps the original data onto its own quantized reconstruction.
+
+    The resulting rotation spreads quantization error evenly across subspaces,
+    which is what the residual PQ stage later benefits from. ``init_rotation``
+    lets the refinement start from a sensible basis (e.g. a variance-balanced
+    PCA rotation) instead of the identity.
+
+    Returns the rotation ``R`` (D x D) and the last iteration's codebooks
+    (``num_subspaces`` x K x D/``num_subspaces``).
+    """
+    D = sample_vectors.shape[1]
+    d_sub = D // num_subspaces
+
+    X = np.ascontiguousarray(sample_vectors, dtype=np.float32)
+    if init_rotation is None:
+        R = np.eye(D, dtype=np.float32)
+    else:
+        R = np.asarray(init_rotation, dtype=np.float32)
+
+    X_proj = X @ R
+    codebooks = np.zeros((num_subspaces, K, d_sub), dtype=np.float32)
+
+    for _ in range(opq_iters):
+        X_quantized = np.empty_like(X_proj)
+
+        for m in range(num_subspaces):
+            sl = slice(m * d_sub, (m + 1) * d_sub)
+            centroids, labels = kmeans2(
+                X_proj[:, sl],
+                K,
+                minit="points",
+                iter=kmeans_iters,
+                seed=seed + m,
+            )
+            codebooks[m] = centroids
+            X_quantized[:, sl] = centroids[labels]
+
+        # Orthogonal Procrustes: closest rotation mapping X onto its
+        # quantized reconstruction (right-multiply convention: X @ R).
+        U, _, Vt = np.linalg.svd(X.T @ X_quantized, full_matrices=False)
+        R = (U @ Vt).astype(np.float32)
+        X_proj = X @ R
+
+    return R, codebooks
+
 
 def build_index(db) -> None:
     """
@@ -76,7 +143,7 @@ def build_index(db) -> None:
     sample /= np.linalg.norm(sample, axis=1, keepdims=True) + 1e-12
     log(f"Step 1/8: sampled {sample_size} rows and normalized them")
 
-    # --- Step 2: PCA Rotation (Variance Balancing) ---
+    # --- Step 2: PCA + OPQ Rotation (Variance Balancing + PQ Alignment) ---
     # PCA finds the directions of maximum spread. Rotating the data into
     # them means later quantization error is spread evenly instead of
     # being wasted on near-zero (low-variance) dimensions.
@@ -102,8 +169,26 @@ def build_index(db) -> None:
     # the same subspace; rot_matrix maps original -> rotated coordinates.
     perm = np.concatenate(sub_axes)
     rot_matrix = eigenvectors[:, perm].astype(np.float32)
+
+    # Refine the PCA basis with OPQ: alternate between PQ-quantizing the
+    # rotated sample and re-solving for the rotation that best reconstructs
+    # it. The variance-balanced PCA matrix is only the starting point, so the
+    # final rotation is both balanced and aligned with the PQ subspaces.
+    opq_rows = min(sample_size, OPQ_SAMPLE_ROWS)
+    rot_matrix, _ = train_opq(
+        sample[:opq_rows],
+        num_subspaces=M_SUBSPACES,
+        K=PQ_CODEBOOK_SIZE,
+        opq_iters=OPQ_ITERS,
+        init_rotation=rot_matrix,
+        seed=42,
+        kmeans_iters=OPQ_KMEANS_ITERS,
+    )
     sample = sample @ rot_matrix
-    log("Step 2/8: PCA rotation computed and applied to the sample")
+    log(
+        f"Step 2/8: PCA-initialized OPQ rotation trained on {opq_rows} rows "
+        f"({OPQ_ITERS} iterations)"
+    )
 
     # --- Step 3 & 4: Two-Level Clustering & int8 Quantization ---
     # Level 1: partition the sample into K1 coarse "super" clusters.

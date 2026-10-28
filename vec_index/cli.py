@@ -19,7 +19,7 @@ from .storage import start_tracking, stop_tracking
 from .text import fetch_sentences_by_ids
 
 DEFAULT_DB_PATH = "OpenSubtitles_en_20M_emb_64.dat"
-DEFAULT_TEXT_PATH = "OpenSubtitles_en_20M_sorted.txt"
+DEFAULT_TEXT_PATH = "en.txt.gz"
 DEFAULT_QUERY = "I am so in love with you."
 DEFAULT_N_PROBE = 128
 
