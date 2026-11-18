@@ -48,3 +48,13 @@ ROT_MATRIX_BYTES = DIMENSION * DIMENSION * FLOAT32_BYTES
 SCALE_BYTES = FLOAT32_BYTES
 CODEBOOK_BYTES = M_SUBSPACES * PQ_CODEBOOK_SIZE * SUB_DIM * FLOAT32_BYTES
 BUNDLE_BYTES = ROT_MATRIX_BYTES + SCALE_BYTES + CODEBOOK_BYTES
+
+# OPQ training limits: the rotation is learned on a capped sample with a few
+# alternations so the build stays in the minutes range on the 20M-row DB.
+OPQ_ITERS = 5
+OPQ_KMEANS_ITERS = 10
+OPQ_SAMPLE_ROWS = 200_000
+
+# Rows processed per pass while assigning, encoding and writing the index;
+# bounds peak build memory independently of the database size.
+BUILD_BATCH_SIZE = 200_000

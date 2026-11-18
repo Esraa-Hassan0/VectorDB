@@ -8,26 +8,24 @@ import numpy as np
 from scipy.cluster.vq import kmeans2
 
 from .config import (
+    BUILD_BATCH_SIZE,
     CHILD_DTYPE,
     DIMENSION,
     M_SUBSPACES,
+    OPQ_ITERS,
+    OPQ_KMEANS_ITERS,
+    OPQ_SAMPLE_ROWS,
     PQ_CODE_BYTES,
     PQ_CODEBOOK_SIZE,
     SUB_DIM,
 )
 from .progress import step_logger
 
-# OPQ training limits: the rotation is learned on a capped sample with a few
-# alternations so the build stays in the minutes range on the 20M-row DB.
-OPQ_ITERS = 5
-OPQ_KMEANS_ITERS = 10
-OPQ_SAMPLE_ROWS = 200_000
-
 
 def train_opq(
     sample_vectors,
     num_subspaces=16,
-    K=256,
+    K=256,  # The number of clusters (centroids) allowed per subspace.
     opq_iters=10,
     init_rotation=None,
     seed=42,
@@ -49,10 +47,16 @@ def train_opq(
     Returns the rotation ``R`` (D x D) and the last iteration's codebooks
     (``num_subspaces`` x K x D/``num_subspaces``).
     """
-    D = sample_vectors.shape[1]
-    d_sub = D // num_subspaces
+    D = sample_vectors.shape[1]  # number of dimensions
+    d_sub = D // num_subspaces  # number of dimensions per subspace
 
-    X = np.ascontiguousarray(sample_vectors, dtype=np.float32)
+    # serves as a critical hardware optimization boundary. It guarantees that the raw memory
+    # block is perfectly aligned for CPU cache architectures and SIMD vector instructions before
+    # the mathematically intense OPQ loop begins.
+    X = np.ascontiguousarray(
+        sample_vectors, dtype=np.float32
+    )  # make sure the sample vectors are in contiguous memory and of type float32
+
     if init_rotation is None:
         R = np.eye(D, dtype=np.float32)
     else:
@@ -65,7 +69,9 @@ def train_opq(
         X_quantized = np.empty_like(X_proj)
 
         for m in range(num_subspaces):
-            sl = slice(m * d_sub, (m + 1) * d_sub)
+            sl = slice(
+                m * d_sub, (m + 1) * d_sub
+            )  # slice the subspace dimensions for the m-th subspace
             centroids, labels = kmeans2(
                 X_proj[:, sl],
                 K,
@@ -73,12 +79,18 @@ def train_opq(
                 iter=kmeans_iters,
                 seed=seed + m,
             )
-            codebooks[m] = centroids
-            X_quantized[:, sl] = centroids[labels]
+            codebooks[m] = centroids  # store the centroids for the m-th subspace
+            X_quantized[:, sl] = centroids[
+                labels
+            ]  # reconstruct the quantized vectors for the m-th subspace
 
         # Orthogonal Procrustes: closest rotation mapping X onto its
         # quantized reconstruction (right-multiply convention: X @ R).
         U, _, Vt = np.linalg.svd(X.T @ X_quantized, full_matrices=False)
+
+        # Building the Perfect Rotation: A mathematical theorem proves that if you take
+        # the U and V.T matrices from the SVD of X.T @ X_quantized and multiply them together
+        # (U V.T), the result is the absolute closest orthogonal matrix to the original correlation matrix.
         R = (U @ Vt).astype(np.float32)
         X_proj = X @ R
 
@@ -127,6 +139,7 @@ def build_index(db) -> None:
     # --- Step 1: Random Sampling Across Whole File ---
     # Sorted indices -> reads walk the memmap roughly forward (fewer seeks).
     sample_idx = np.sort(rng.choice(num_records, size=sample_size, replace=False))
+
     # Map the whole DB into memory without copying it (OS pages it in on demand).
     db_mmap = np.memmap(
         db.db_path, dtype=np.float32, mode="r", shape=(num_records, DIMENSION)
@@ -136,8 +149,10 @@ def build_index(db) -> None:
     sample = np.empty((sample_size, DIMENSION), dtype=np.float32)
     chunk_s = 50_000
     for i in range(0, sample_size, chunk_s):
-        sl = sample_idx[i : i + chunk_s]
-        sample[i : i + len(sl)] = db_mmap[sl]
+        sl = sample_idx[i : i + chunk_s]  # slice of sample indices for this chunk
+        sample[i : i + len(sl)] = db_mmap[
+            sl
+        ]  # read the corresponding rows from the memmap into the sample array
 
     # Normalize sample
     sample /= np.linalg.norm(sample, axis=1, keepdims=True) + 1e-12
@@ -194,6 +209,7 @@ def build_index(db) -> None:
     # Level 1: partition the sample into K1 coarse "super" clusters.
     super_c, super_labels = kmeans2(sample, K1, iter=20, minit="points", seed=42)
     super_c = super_c.astype(np.float32)
+
     # Normalize centroids so cosine similarity == plain dot product.
     super_c /= np.linalg.norm(super_c, axis=1, keepdims=True) + 1e-12
 
@@ -246,7 +262,6 @@ def build_index(db) -> None:
     )
     list_counts = np.zeros(K_total, dtype=np.int64)  # rows per child cluster
 
-    batch_size = 200_000  # rows processed per pass; bounds peak memory
     # Use 3 super-clusters for boundary-aware routing
     # (a row near a super boundary may belong to a child of a neighbour,
     #  so we score all 3*K2 candidate children, not just the nearest K2).
@@ -262,8 +277,8 @@ def build_index(db) -> None:
     # simply super * K2 + local_child.
     child_c_flat = child_c.reshape(K_total, DIMENSION)
 
-    for start in range(0, num_records, batch_size):
-        end = min(start + batch_size, num_records)
+    for start in range(0, num_records, BUILD_BATCH_SIZE):
+        end = min(start + BUILD_BATCH_SIZE, num_records)  # slice for this batch
         vecs = np.array(db_mmap[start:end], dtype=np.float32)
         vecs /= np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-12
         vecs = vecs @ rot_matrix  # same normalize + rotate as at query time
@@ -283,10 +298,12 @@ def build_index(db) -> None:
             best_local = np.argmax(vecs[i] @ c_child_centers.T)
             f_ids[i] = c_child_idx[best_local]
 
-        assign_mmap[start:end] = f_ids
-        list_counts += np.bincount(f_ids, minlength=K_total)
+        assign_mmap[start:end] = f_ids  # write the assigned child IDs for this batch
+        list_counts += np.bincount(
+            f_ids, minlength=K_total
+        )  # update counts of rows per child cluster because we just assigned a batch of rows
 
-        # Collect residuals for PQ training
+        # Collect residuals for PQ training because the residual PQ codebook is trained on (vector - assigned centroid).
         need = res_sample_size - res_collected
         if need > 0:
             take = min(need, len(vecs))
@@ -340,11 +357,12 @@ def build_index(db) -> None:
     # Precompute squared codebook norms so the nearest-centroid search
     # becomes ||cb||^2 - 2*(q.cb): one matmul instead of a full distance matrix.
     cb_norms_sq = np.sum(codebook**2, axis=2)
+    
     # Dequantize the assigned centroids once (not per batch).
     child_f32 = child_i8.reshape(K_total, DIMENSION).astype(np.float32) / i8_scale
 
-    for start in range(0, num_records, batch_size):
-        end = min(start + batch_size, num_records)
+    for start in range(0, num_records, BUILD_BATCH_SIZE):
+        end = min(start + BUILD_BATCH_SIZE, num_records)
         vecs = np.array(db_mmap[start:end], dtype=np.float32)
         vecs /= np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-12
         vecs = vecs @ rot_matrix
@@ -393,8 +411,8 @@ def build_index(db) -> None:
     # Per-cluster write cursor; starts at each cluster's block offset.
     cursors = offsets[:-1].copy()
 
-    for start in range(0, num_records, batch_size):
-        end = min(start + batch_size, num_records)
+    for start in range(0, num_records, BUILD_BATCH_SIZE):
+        end = min(start + BUILD_BATCH_SIZE, num_records)
         f_ids = np.array(assign_mmap[start:end])
         b_codes = np.array(codes_mmap[start:end])
         row_ids = np.arange(start, end, dtype=np.uint32)

@@ -72,12 +72,12 @@ def _infer_layout(db, n_probe: int):
 
 
 def retrieve_one(
-    db, query: np.ndarray, skip: int, top_k: int = 10
+    db, query: np.ndarray, n_probe: int, top_k: int = 10
 ) -> tuple[list[int], int, int]:
     """
     Approximate-nearest-neighbour search for a single query vector.
 
-    `skip` is the grading knob (n_probe): larger -> more clusters probed ->
+    `n_probe` is the grading knob: larger -> more clusters probed ->
     better recall but more bytes read.
 
     Returns (top_k row IDs, bytes_read, dist_bytes):
@@ -102,14 +102,16 @@ def retrieve_one(
     dist_bytes += ROT_MATRIX_BYTES  # 64 dot products of 64 dims
     log("Step 1/7: read codebook bundle and rotated the query")
 
-    K1, K2, c, R = _infer_layout(db, skip)
+    K1, K2, c, R = _infer_layout(db, n_probe)
 
     # 2. Super Centroid Scan
     # Score every coarse centroid against the query (one int8 matmul).
     with open_binary(db.super_path) as f:
         super_buf = f.read(K1 * SUPER_CENTROID_BYTES)
-    super_i8 = np.frombuffer(super_buf, dtype=np.int8).reshape(K1, DIMENSION)
+
+    super_i8 = np.frombuffer(super_buf, dtype=np.int8).reshape(K1, DIMENSION) # the super centroids are stored as int8, so we read them as such
     bytes_read += K1 * SUPER_CENTROID_BYTES
+
     # int8 centroids were stored as round(c * i8_scale), so dequantizing is
     # a division by i8_scale (not a multiplication).
     super_scores = (super_i8 @ q_rot) / i8_scale
@@ -148,7 +150,6 @@ def retrieve_one(
 
     # Probe the n_probe best child lists overall (may be fewer than requested
     # when the candidate pool is small).
-    n_probe = skip
     actual_probe = min(n_probe, len(all_c_scores))
     top_p_idx = np.argpartition(-all_c_scores, actual_probe - 1)[:actual_probe]
 
@@ -164,6 +165,8 @@ def retrieve_one(
     # LUT[m, k] = dot(q's m-th chunk, codebook[m][k]). With 16 chunks x 256
     # entries this is 4096 ops instead of 256 x 64 per candidate, so PQ
     # scoring becomes a cheap table lookup + add.
+    # (Einstein Summation Convention) is a highly optimized C-level function that performs
+    # complex, multi-dimensional tensor multiplications without creating intermediate arrays in RAM.
     lut = np.einsum("md,mkd->mk", q_rot.reshape(M_SUBSPACES, SUB_DIM), codebook)
     dist_bytes += PQ_CODEBOOK_SIZE * PQ_CODEBOOK_SIZE  # 256 full 64D comparisons
     log("Step 4/7: built 16x256 PQ lookup table")
@@ -288,15 +291,15 @@ def retrieve_one(
 
 
 def retrieve(
-    db, queries: np.ndarray, skip: int, top_k: int = 10
+    db, queries: np.ndarray, n_probe: int, top_k: int = 10
 ) -> tuple[list[list[int]], int, int]:
     """Runs retrieve_one per query and sums the two cost counters."""
-    queries = np.atleast_2d(np.asarray(queries, dtype=np.float32))
+    queries = np.atleast_2d(np.asarray(queries, dtype=np.float32)) # ensure 2D
     results = []
     total_bytes_read = 0
     total_dist_bytes = 0
     for query in queries:
-        result, bytes_read, dist_bytes = retrieve_one(db, query, skip, top_k)
+        result, bytes_read, dist_bytes = retrieve_one(db, query, n_probe, top_k)
         results.append(result)
         total_bytes_read += bytes_read
         total_dist_bytes += dist_bytes
