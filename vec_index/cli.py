@@ -12,14 +12,17 @@ from .config import (
     C_COST,
     DIMENSION,
     FLOAT32_VECTOR_BYTES,
-    ROT_CODEBOOK_SUFFIX,
 )
 from .database import VecDB
 from .storage import start_tracking, stop_tracking
 from .text import fetch_sentences_by_ids
 
 DEFAULT_DB_PATH = "OpenSubtitles_en_20M_emb_64.dat"
-DEFAULT_TEXT_PATH = "en.txt.gz"
+# Must be the SORTED, row-aligned training text (row `i` of this file is the
+# sentence behind row `i` of the DB), not the raw `en.txt.gz` dump: the dump is
+# neither sorted nor deduplicated, so IDs from the index would print unrelated
+# sentences.
+DEFAULT_TEXT_PATH = "OpenSubtitles_en_20M_sorted.txt"
 DEFAULT_QUERY = "I am so in love with you."
 DEFAULT_N_PROBE = 128
 
@@ -44,7 +47,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: Could not find raw database '{db_path}'")
         return 1
 
-    needs_build = not os.path.exists(db_path + ROT_CODEBOOK_SUFFIX)
+    if not os.path.exists(text_path):
+        print(
+            f"[Warning] Sentence text file '{text_path}' not found; the top-10 "
+            "results will show IDs only. Pass the row-aligned sorted training "
+            "text (e.g. OpenSubtitles_en_20M_sorted.txt) as the 3rd argument."
+        )
+
+    needs_build = not VecDB.index_exists(db_path)
 
     print("--- Initialization ---")
     t0 = time.time()
