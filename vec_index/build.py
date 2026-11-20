@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 
 import numpy as np
@@ -233,6 +234,11 @@ def build_index(db) -> None:
         fc /= np.linalg.norm(fc, axis=1, keepdims=True) + 1e-12
         child_c[c] = fc
 
+    # Re-align each super centroid with the normalized mean of its K2 child
+    # centroids so coarse query-time routing directly reflects the child lists.
+    super_c = np.mean(child_c, axis=1)
+    super_c /= np.linalg.norm(super_c, axis=1, keepdims=True) + 1e-12
+
     # Global scale for int8 quantization
     # One shared scale keeps every centroid in the same [-127, 127]
     # grid, so a single multiplier dequantizes everything later.
@@ -248,6 +254,11 @@ def build_index(db) -> None:
         f"quantized to int8 and wrote {db.super_path}"
     )
 
+    # Free the 3M-row clustering sample (~768 MB) before allocating the
+    # 1M-row residual training sample so peak build RAM stays well under 1.5 GB.
+    del sample, super_labels
+    gc.collect()
+
     # --- Step 5: Multi-Parent Assignment ---
     # Scratch files: per-row child ID and PQ codes, written as memmaps
     # because both are num_records-sized and don't fit comfortably in RAM.
@@ -262,59 +273,68 @@ def build_index(db) -> None:
     )
     list_counts = np.zeros(K_total, dtype=np.int64)  # rows per child cluster
 
-    # Use 3 super-clusters for boundary-aware routing
+    # Use 6 super-clusters for boundary-aware routing
     # (a row near a super boundary may belong to a child of a neighbour,
-    #  so we score all 3*K2 candidate children, not just the nearest K2).
-    top_supers = min(3, K1)
+    #  so we score all 6*K2 candidate children, not just the nearest K2).
+    top_supers = min(6, K1)
 
-    # We will collect a 1M subsample of residuals to train the codebook
+    # Collect a 500k subsample of residuals uniformly across all batches
     # (storing all 20M residuals would need as much RAM as the DB itself).
-    res_sample_size = min(num_records, 1_000_000)
+    res_sample_size = min(num_records, 500_000)
     res_sample = np.empty((res_sample_size, DIMENSION), dtype=np.float32)
     res_collected = 0
+    num_batches = (num_records + BUILD_BATCH_SIZE - 1) // BUILD_BATCH_SIZE
+    res_per_batch = (res_sample_size + num_batches - 1) // num_batches
 
-    # Flatten (K1, K2, dim) -> (K_total, dim) so a child's flat index is
-    # simply super * K2 + local_child.
-    child_c_flat = child_c.reshape(K_total, DIMENSION)
+    # Dequantized child centroids for residual collection.
+    child_f32_all = child_i8.reshape(K_total, DIMENSION).astype(np.float32) / i8_scale
 
     for start in range(0, num_records, BUILD_BATCH_SIZE):
         end = min(start + BUILD_BATCH_SIZE, num_records)  # slice for this batch
+        b_len = end - start
         vecs = np.array(db_mmap[start:end], dtype=np.float32)
         vecs /= np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-12
         vecs = vecs @ rot_matrix  # same normalize + rotate as at query time
 
-        # Find top 3 super-clusters
+        # Find top_supers super-clusters
         s_scores = vecs @ super_c.T  # (batch, K1) similarity scores
         best_s = np.argpartition(-s_scores, top_supers - 1, axis=1)[:, :top_supers]
 
-        # Evaluate all children of those 3 supers
-        f_ids = np.empty(end - start, dtype=np.int32)
-        for i in range(end - start):
-            c_idx = best_s[i]
-            # Expand the 3 chosen supers into their flat child indices:
-            # [s*K2, s*K2+1, ..., s*K2+K2-1] for each super.
-            c_child_idx = (c_idx[:, None] * K2 + np.arange(K2)).flatten()
-            c_child_centers = child_c_flat[c_child_idx]
-            best_local = np.argmax(vecs[i] @ c_child_centers.T)
-            f_ids[i] = c_child_idx[best_local]
+        # Group rows by super-cluster ID so each super uses a single BLAS
+        # matmul (faster than per-row einsum and uses minimal transient RAM).
+        best_scores_batch = np.full(b_len, -np.inf, dtype=np.float32)
+        f_ids = np.zeros(b_len, dtype=np.int32)
+        for t_idx in range(top_supers):
+            s_col = best_s[:, t_idx]
+            order_s = np.argsort(s_col)
+            sorted_s = s_col[order_s]
+            uniq_s, split_idx, cnts = np.unique(
+                sorted_s, return_index=True, return_counts=True
+            )
+            for u_s, s_i, cnt in zip(uniq_s, split_idx, cnts):
+                row_idx = order_s[s_i : s_i + cnt]
+                scores = vecs[row_idx] @ child_c[u_s].T  # (cnt, K2) BLAS GEMM
+                local_best = np.argmax(scores, axis=1)
+                local_max = scores[np.arange(cnt), local_best]
+                better = local_max > best_scores_batch[row_idx]
+                upd_rows = row_idx[better]
+                best_scores_batch[upd_rows] = local_max[better]
+                f_ids[upd_rows] = (int(u_s) * K2 + local_best[better]).astype(np.int32)
 
         assign_mmap[start:end] = f_ids  # write the assigned child IDs for this batch
         list_counts += np.bincount(
             f_ids, minlength=K_total
-        )  # update counts of rows per child cluster because we just assigned a batch of rows
+        )  # update counts of rows per child cluster
 
-        # Collect residuals for PQ training because the residual PQ codebook is trained on (vector - assigned centroid).
+        # Collect residuals uniformly across the dataset for PQ training
         need = res_sample_size - res_collected
         if need > 0:
-            take = min(need, len(vecs))
-            # Dequantized centroid: child_i8 / i8_scale
-            assigned_centroids = (
-                child_i8.reshape(K_total, DIMENSION)[f_ids[:take]].astype(np.float32)
-                / i8_scale
-            )
-            # residual = rotated vector - its (dequantized) child centroid
+            take = min(need, res_per_batch, b_len)
+            step = max(1, b_len // take)
+            pick = np.arange(0, step * take, step)[:take]
+            assigned_centroids = child_f32_all[f_ids[pick]]
             res_sample[res_collected : res_collected + take] = (
-                vecs[:take] - assigned_centroids
+                vecs[pick] - assigned_centroids
             )
             res_collected += take
 
@@ -323,11 +343,37 @@ def build_index(db) -> None:
         f"collected {res_collected} residuals"
     )
 
-    # --- Step 6: Residual PQ Training ---
+    # --- Step 6: Residual-OPQ Rotation Refinement & Codebook Training ---
+    # Refine the orthogonal rotation R on the actual residuals (x - c) so the
+    # 16 4-dim subspaces minimize residual quantization distortion, and fold
+    # that residual rotation into rot_matrix + super/child centroids.
+    opq_res_rows = min(res_collected, OPQ_SAMPLE_ROWS)
+    res_rot, _ = train_opq(
+        res_sample[:opq_res_rows],
+        num_subspaces=M_SUBSPACES,
+        K=PQ_CODEBOOK_SIZE,
+        opq_iters=OPQ_ITERS,
+        init_rotation=np.eye(DIMENSION, dtype=np.float32),
+        seed=142,
+        kmeans_iters=OPQ_KMEANS_ITERS,
+    )
+    rot_matrix = (rot_matrix @ res_rot).astype(np.float32)
+    super_c = super_c @ res_rot
+    child_c = child_c.reshape(K_total, DIMENSION) @ res_rot
+    child_c = child_c.reshape(K1, K2, DIMENSION)
+
+    global_max = max(np.max(np.abs(super_c)), np.max(np.abs(child_c)))
+    i8_scale = np.float32(127.0 / global_max)
+    super_i8 = np.round(super_c * i8_scale).astype(np.int8)
+    child_i8 = np.round(child_c * i8_scale).astype(np.int8)
+    super_i8.tofile(db.super_path)
+
+    res_sample = res_sample[:res_collected] @ res_rot
+
     # Each of the 16 subspaces gets its own 256-centroid codebook (k-means
     # over the 4-dim residual chunks), stored as (m, centroid, dim).
     codebook = np.empty((M_SUBSPACES, PQ_CODEBOOK_SIZE, SUB_DIM), dtype=np.float32)
-    res_sample_sub = res_sample.reshape(res_sample_size, M_SUBSPACES, SUB_DIM)
+    res_sample_sub = res_sample.reshape(res_collected, M_SUBSPACES, SUB_DIM)
     for m in range(M_SUBSPACES):
         cb, _ = kmeans2(
             res_sample_sub[:, m, :],
@@ -352,12 +398,13 @@ def build_index(db) -> None:
     )
 
     del res_sample, res_sample_sub  # free the residual sample before encoding
+    gc.collect()
 
     # --- Step 7: PQ Encoding ---
     # Precompute squared codebook norms so the nearest-centroid search
     # becomes ||cb||^2 - 2*(q.cb): one matmul instead of a full distance matrix.
     cb_norms_sq = np.sum(codebook**2, axis=2)
-    
+
     # Dequantize the assigned centroids once (not per batch).
     child_f32 = child_i8.reshape(K_total, DIMENSION).astype(np.float32) / i8_scale
 
@@ -368,17 +415,20 @@ def build_index(db) -> None:
         vecs = vecs @ rot_matrix
 
         f_ids = assign_mmap[start:end]
-        residuals = vecs - child_f32[f_ids]
+        vecs -= child_f32[f_ids]  # compute residuals in-place to save RAM
 
         # Encode each 4-dim residual chunk with its own codebook -> 16 bytes/row.
-        res_sub = residuals.reshape(end - start, M_SUBSPACES, SUB_DIM)
+        res_sub = vecs.reshape(end - start, M_SUBSPACES, SUB_DIM)
         batch_codes = np.empty((end - start, M_SUBSPACES), dtype=np.uint8)
         for m in range(M_SUBSPACES):
             dots = res_sub[:, m, :] @ codebook[m].T
-            dists = cb_norms_sq[m][None, :] - 2.0 * dots
-            batch_codes[:, m] = np.argmin(dists, axis=1).astype(np.uint8)
+            dots *= -2.0
+            dots += cb_norms_sq[m][None, :]
+            batch_codes[:, m] = np.argmin(dots, axis=1).astype(np.uint8)
 
         codes_mmap[start:end] = batch_codes
+        if (start // BUILD_BATCH_SIZE) % 10 == 0:
+            codes_mmap.flush()
 
     assign_mmap.flush()
     codes_mmap.flush()
