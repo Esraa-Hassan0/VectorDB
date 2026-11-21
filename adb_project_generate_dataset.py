@@ -146,7 +146,7 @@ def download_source(
             if total_size:
                 pct = 100 * downloaded / total_size
                 print(
-                    f"\r[download] {downloaded/1e6:,.0f} MB / {total_size/1e6:,.0f} MB "
+                    f"\r[download] {downloaded / 1e6:,.0f} MB / {total_size / 1e6:,.0f} MB "
                     f"({pct:.1f}%)",
                     end="",
                     flush=True,
@@ -210,7 +210,7 @@ def build_sorted_training_sentences(
             if count % 1_000_000 == 0:
                 print(
                     f"[train-text] {count:,} unique sentences so far "
-                    f"({time.time()-t0:.0f}s, line {i:,})"
+                    f"({time.time() - t0:.0f}s, line {i:,})"
                 )
             if count >= target_pool:
                 break
@@ -529,11 +529,11 @@ def build_test_set(
             line = line.strip()
             if not _is_acceptable_line(line):
                 continue
-                
+
             line_hash = hash(line)
             if line_hash in seen_hashes_this_pass:
                 continue
-                
+
             seen_hashes_this_pass.add(line_hash)
             unique_index += 1
 
@@ -568,7 +568,7 @@ def build_test_set(
     print(
         f"[test] Embedding {len(candidate_pool):,} candidates sequentially -> target {size:,} rows"
     )
-    
+
     # Written straight to test_emb_file as rows are accepted -- no full
     # (size x DIMENSION) array is built in RAM here.
     kept_sentences = _encode_unique_embeddings(
@@ -584,6 +584,7 @@ def build_test_set(
         for s in kept_sentences:
             fout.write(s + "\n")
     print(f"[test] Wrote {test_txt_file} and {test_emb_file}")
+
 
 # ---------------------------------------------------------------------
 # CLI

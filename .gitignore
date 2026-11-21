@@ -8,3 +8,4 @@ test_*_*.txt
 __pycache__/**
 *.pdf
 */__pycache__
+venv

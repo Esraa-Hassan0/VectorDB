@@ -151,7 +151,7 @@ from vec_db import VecDB, fetch_sentences_by_ids
 
 db = VecDB(database_file_path="OpenSubtitles_en_20M_emb_64.dat", new_db=False)
 
-query = np.random.randn(64).astype(np.float32)   # or embed a sentence
+query = np.random.randn(64).astype(np.float32)  # or embed a sentence
 ids, bytes_read, dist_bytes = db.retrieve_one(query, skip=128, top_k=10)
 results, total_bytes, total_dist = db.retrieve(queries, skip=128, top_k=10)
 

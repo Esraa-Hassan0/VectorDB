@@ -1,7 +1,12 @@
-"""Query-time retrieval: coarse scan -> PQ scan -> shortlist -> re-rank."""
+"""Query-time retrieval: coarse scan -> PQ scan -> shortlist -> exact re-rank.
+
+No state survives a call: every file is opened, read and closed inside
+``retrieve_one``; nothing is stored on ``db`` or at module level.
+"""
 
 from __future__ import annotations
 
+import math
 import os
 
 import numpy as np
@@ -11,296 +16,303 @@ from .config import (
     CHILD_RECORD_BYTES,
     CODEBOOK_BYTES,
     DIMENSION,
+    INT8_BYTES,
+    INT8_CENTROID_CMP_BYTES,
     M_SUBSPACES,
+    MIN_SUPERS,
+    POOL_FACTOR,
     PQ_CODE_BYTES,
     PQ_CODEBOOK_SIZE,
+    PQ_CODEWORD_CMP_BYTES,
+    PQ_SCAN_CMP_BYTES,
+    R2_FLOOR,
+    R2_SLOPE,
+    R1_FRAC_PROBES,
+    R1_FRAC_VALUES,
+    R_FLOOR,
+    R_SLOPE,
+    RERANK_CMP_BYTES,
     ROT_MATRIX_BYTES,
+    ROTATION_ROW_CMP_BYTES,
     ROW_BYTES,
     ROW_ID_BYTES,
     SCALE_BYTES,
+    SCAN_CHUNK_ROWS,
     SUB_DIM,
     SUPER_CENTROID_BYTES,
+    VEC8_CMP_BYTES,
+    VEC8_SCALE_BYTES,
 )
-from .progress import step_logger
 from .storage import open_binary, pread
-
-# Rows of PQ codes read and scored per chunk during the scan. Bounds transient
-# RAM (chunk * 16 B codes plus a small float32 score buffer) regardless of how
-# large an individual inverted list is.
-SCAN_CHUNK_ROWS = 200_000
 
 
 def _read_bundle(path: str):
-    """Read the rotation matrix, int8 scale and PQ codebook in one pass.
-
-    The file has a fixed layout, so no parsing or metadata is needed:
-    16384 B matrix + 4 B scale + 65536 B codebook.
-    """
+    """Rotation (f32) + int8 scale (f32) + PQ codebook (f16) + refine scales (f32), one pass."""
     with open_binary(path) as f:
         rot_buf = f.read(ROT_MATRIX_BYTES)
         scale_buf = f.read(SCALE_BYTES)
         cb_buf = f.read(CODEBOOK_BYTES)
-
-    rot_matrix = np.frombuffer(rot_buf, dtype=np.float32).reshape(DIMENSION, DIMENSION)
-    i8_scale = np.frombuffer(scale_buf, dtype=np.float32)[0]
-    codebook = np.frombuffer(cb_buf, dtype=np.float32).reshape(
-        M_SUBSPACES, PQ_CODEBOOK_SIZE, SUB_DIM
+        s8_buf = f.read(VEC8_SCALE_BYTES)
+    rot = np.frombuffer(rot_buf, dtype=np.float32).reshape(DIMENSION, DIMENSION)
+    scale = np.frombuffer(scale_buf, dtype=np.float32)[0]
+    cb = (
+        np.frombuffer(cb_buf, dtype=np.float16)
+        .reshape(M_SUBSPACES, PQ_CODEBOOK_SIZE, SUB_DIM)
+        .astype(np.float32)
     )
-    return rot_matrix, i8_scale, codebook, len(rot_buf) + len(scale_buf) + len(cb_buf)
+    s8 = np.frombuffer(s8_buf, dtype=np.float32)
+    nbytes = len(rot_buf) + len(scale_buf) + len(cb_buf) + len(s8_buf)
+    return rot, scale, cb, s8, nbytes
 
 
-def _infer_layout(db, n_probe: int):
-    """Recover K1/K2 and the search widths from file sizes (no caching).
-
-    Nothing about the index is kept between queries, so every call re-derives
-    the layout from the sidecar file sizes.
-    """
+def _plan(db, n_probe, pool_factor):
+    """Derive (K1, K2, c, R) from file sizes and the knob. Nothing is cached."""
     K1 = os.path.getsize(db.super_path) // SUPER_CENTROID_BYTES
-    K_total = os.path.getsize(db.child_path) // CHILD_RECORD_BYTES
-    K2 = K_total // K1
+    K2 = (os.path.getsize(db.child_path) // CHILD_RECORD_BYTES) // K1
+    # c supers are opened so that their children form a pool of ~pool_factor*P
+    # candidates for the "best P children" selection (was: P/4 supers, which
+    # opened ALL 256 supers for P >= 1024 -- a flat scan of 32k centroids).
+    c = int(min(K1, max(MIN_SUPERS, math.ceil(pool_factor * n_probe / K2))))
+    return K1, K2, c
 
-    # c = number of super clusters scanned (coarse level)
-    # R = shortlist size kept for exact re-ranking.
-    #
-    # Each extra shortlist row costs only ~260 B of reads plus 100 cost units,
-    # while giving the exact math a wider net to recover true neighbours that
-    # the lossy PQ score ranked too low. Tying R to n_probe widens the net on
-    # high-recall probes; raise the floor here to widen it at every n_probe.
-    c = min(K1, max(6, n_probe // 4))
-    R = max(100, 4 * n_probe)
-    return K1, K2, c, R
+
+def _batches(offs, lens, bases, max_rows):
+    """Group probed lists (sorted by file offset) into scan batches <= max_rows."""
+    cur = []
+    rows = 0
+    for off, ln, bs in zip(offs, lens, bases):
+        off, ln = int(off), int(ln)
+        while ln > 0:  # split pathological lists so a batch stays bounded
+            take = min(ln, max_rows)
+            if cur and rows + take > max_rows:
+                yield cur
+                cur, rows = [], 0
+            cur.append((off, take, bs))
+            rows += take
+            off += take
+            ln -= take
+    if cur:
+        yield cur
 
 
 def retrieve_one(
-    db, query: np.ndarray, n_probe: int, top_k: int = 10
+    db,
+    query: np.ndarray,
+    n_probe: int,
+    top_k: int = 10,
+    *,
+    pool_factor: float = POOL_FACTOR,
+    r_floor: int = R_FLOOR,
+    r1_frac: float | None = None,
+    r_slope: float = 0.0,
+    r2_floor: int = R2_FLOOR,
+    r2_slope: float = R2_SLOPE,
+    refine: bool = True,
+    query_int8: bool = True,
 ) -> tuple[list[int], int, int]:
-    """
-    Approximate-nearest-neighbour search for a single query vector.
+    """Approximate top-k for one query.
 
-    `n_probe` is the grading knob: larger -> more clusters probed ->
-    better recall but more bytes read.
-
-    Returns (top_k row IDs, bytes_read, dist_bytes):
-      bytes_read : bytes actually pulled from disk (strictly counted).
-      dist_bytes : distance_computations * 256, i.e. the "virtual" comparison
-                   work the grader charges for. Ranking cost:
-                   cost = bytes_read + C_COST * dist_bytes / 256.
+    n_probe = number of child inverted lists scanned (the accuracy/cost knob).
+    Returns (row ids, bytes_read, dist_bytes); every dist_bytes term is
+    comparisons * bytes-per-comparison (see config.py).
     """
     bytes_read = 0
     dist_bytes = 0
-    log = step_logger("retrieve", precision=4)
 
-    # 1. Normalize and Rotate
-    # Cosine similarity == dot product once the query is unit length.
+    # 1. normalise + rotate ------------------------------------------------
     q = np.asarray(query, dtype=np.float32).reshape(-1)
     q_norm = q / (np.linalg.norm(q) + 1e-12)
+    rot, i8_scale, codebook, vec8_scale, nb = _read_bundle(db.rot_cb_path)
+    bytes_read += nb
+    q_rot = q_norm @ rot
+    dist_bytes += DIMENSION * ROTATION_ROW_CMP_BYTES  # 64 comparisons x 256 B
 
-    rot_matrix, i8_scale, codebook, bundle_bytes = _read_bundle(db.rot_cb_path)
-    bytes_read += bundle_bytes
+    K1, K2, c = _plan(db, n_probe, pool_factor)
 
-    q_rot = q_norm @ rot_matrix  # query into the same space as the index
-    dist_bytes += ROT_MATRIX_BYTES  # 64 dot products of 64 dims
-    log("Step 1/7: read codebook bundle and rotated the query")
+    # Coarse scans compare int8 centroids with an int8 copy of the query, so the
+    # "64 bytes per comparison" claim is true for BOTH operands.
+    if query_int8:
+        q_scale = 127.0 / (float(np.max(np.abs(q_rot))) + 1e-12)
+        q_c = np.clip(np.rint(q_rot * q_scale), -127, 127).astype(np.float32)
+        deq = np.float32(i8_scale * q_scale)
+    else:
+        q_c, deq = q_rot, i8_scale
 
-    K1, K2, c, R = _infer_layout(db, n_probe)
-
-    # 2. Super Centroid Scan
-    # Score every coarse centroid against the query (one int8 matmul).
+    # 2. super scan --------------------------------------------------------
     with open_binary(db.super_path) as f:
-        super_buf = f.read(K1 * SUPER_CENTROID_BYTES)
-
-    super_i8 = np.frombuffer(super_buf, dtype=np.int8).reshape(K1, DIMENSION) # the super centroids are stored as int8, so we read them as such
-    bytes_read += K1 * SUPER_CENTROID_BYTES
-
-    # int8 centroids were stored as round(c * i8_scale), so dequantizing is
-    # a division by i8_scale (not a multiplication).
-    super_scores = (super_i8 @ q_rot) / i8_scale
-    dist_bytes += K1 * DIMENSION  # K1 comparisons in the rotated space
-
-    # Keep the c best supers (argpartition is O(n) vs sort's O(n log n)).
+        sbuf = f.read(K1 * SUPER_CENTROID_BYTES)
+    bytes_read += len(sbuf)
+    super_i8 = np.frombuffer(sbuf, dtype=np.int8).reshape(K1, DIMENSION)
+    super_scores = (super_i8.astype(np.float32) @ q_c) / deq
+    dist_bytes += K1 * INT8_CENTROID_CMP_BYTES
     top_c = np.argpartition(-super_scores, c - 1)[:c]
-    log(f"Step 2/7: scored {K1} super centroids, kept top {len(top_c)}")
 
-    # 3. Child Centroid Scan
-    # Read the metadata blocks of the chosen supers only (sorted by super ID
-    # so disk reads move forward).
-    child_block_bytes = K2 * CHILD_RECORD_BYTES
-    c_scores_list = []
-    c_offsets_list = []
-    c_lengths_list = []
-
-    fd_child = os.open(db.child_path, os.O_RDONLY)
+    # 3. child scan (only the c chosen supers) -----------------------------
+    block = K2 * CHILD_RECORD_BYTES
+    sc_l, off_l, len_l = [], [], []
+    fd = os.open(db.child_path, os.O_RDONLY)
     try:
         for s_id in np.sort(top_c):
-            buf = pread(fd_child, child_block_bytes, int(s_id) * child_block_bytes)
+            buf = pread(fd, block, int(s_id) * block)
             bytes_read += len(buf)
-            c_meta = np.frombuffer(buf, dtype=CHILD_DTYPE)
-
-            c_scores_list.append((c_meta["centroid"] @ q_rot) / i8_scale)
-            dist_bytes += K2 * DIMENSION  # K2 child comparisons per super
-
-            c_offsets_list.append(c_meta["offset"])
-            c_lengths_list.append(c_meta["length"])
+            meta = np.frombuffer(buf, dtype=CHILD_DTYPE)
+            sc_l.append((meta["centroid"].astype(np.float32) @ q_c) / deq)
+            dist_bytes += K2 * INT8_CENTROID_CMP_BYTES
+            off_l.append(meta["offset"])
+            len_l.append(meta["length"])
     finally:
-        os.close(fd_child)
+        os.close(fd)
+    all_s = np.concatenate(sc_l)
+    all_o = np.concatenate(off_l)
+    all_n = np.concatenate(len_l)
+    probe = min(n_probe, len(all_s))
+    if probe <= 0:
+        return [], int(bytes_read), int(dist_bytes)
+    sel = np.argpartition(-all_s, probe - 1)[:probe]
+    order = np.argsort(all_o[sel])  # ascending file offset -> forward reads
+    p_off, p_len, p_base = all_o[sel][order], all_n[sel][order], all_s[sel][order]
 
-    all_c_scores = np.concatenate(c_scores_list)
-    all_c_offsets = np.concatenate(c_offsets_list)
-    all_c_lengths = np.concatenate(c_lengths_list)
+    # PQ shortlist size: a fraction of the rows we are about to scan (known now from the
+    # list lengths), so it follows list-size imbalance instead of assuming ~610 rows/list.
+    n_cand = int(p_len.sum())
+    if r1_frac is None:
+        r1_frac = float(np.interp(n_probe, R1_FRAC_PROBES, R1_FRAC_VALUES))
+    R = int(max(r_floor, r_slope * n_probe, math.ceil(r1_frac * n_cand)))
 
-    # Probe the n_probe best child lists overall (may be fewer than requested
-    # when the candidate pool is small).
-    actual_probe = min(n_probe, len(all_c_scores))
-    top_p_idx = np.argpartition(-all_c_scores, actual_probe - 1)[:actual_probe]
-
-    probed_offsets = all_c_offsets[top_p_idx]  # block start in codes.u8
-    probed_lengths = all_c_lengths[top_p_idx]  # rows in that block
-    probed_basescores = all_c_scores[top_p_idx]  # coarse centroid score
-    log(
-        f"Step 3/7: scored {len(all_c_scores)} child centroids, "
-        f"probing {len(top_p_idx)} lists"
-    )
-
-    # 4. LUT Build
-    # LUT[m, k] = dot(q's m-th chunk, codebook[m][k]). With 16 chunks x 256
-    # entries this is 4096 ops instead of 256 x 64 per candidate, so PQ
-    # scoring becomes a cheap table lookup + add.
-    # (Einstein Summation Convention) is a highly optimized C-level function that performs
-    # complex, multi-dimensional tensor multiplications without creating intermediate arrays in RAM.
+    # 4. PQ lookup table (shared by all lists thanks to inner product) -----
     lut = np.einsum("md,mkd->mk", q_rot.reshape(M_SUBSPACES, SUB_DIM), codebook)
-    dist_bytes += PQ_CODEBOOK_SIZE * PQ_CODEBOOK_SIZE  # 256 full 64D comparisons
-    log("Step 4/7: built 16x256 PQ lookup table")
+    dist_bytes += M_SUBSPACES * PQ_CODEBOOK_SIZE * PQ_CODEWORD_CMP_BYTES  # 4096 x 16 B
 
-    # 5. PQ Code Scan
-    # Score candidates in bounded chunks and merge each chunk into a running
-    # top-R set. This keeps transient RAM flat even if one inverted list is
-    # pathologically large (a bad build can leave a single list holding
-    # millions of rows), instead of materialising every candidate at once.
-    #
-    # Sort lists by offset to optimize disk reads (codes/ids are
-    # cluster-sorted, so ascending offsets = sequential I/O).
-    sort_lists = np.argsort(probed_offsets)
-    probed_offsets = probed_offsets[sort_lists]
-    probed_lengths = probed_lengths[sort_lists]
-    probed_basescores = probed_basescores[sort_lists]
-
-    best_scores = np.empty(0, dtype=np.float32)
-    best_idx = np.empty(0, dtype=np.int64)
+    # 5. PQ scan, many lists per vectorised batch --------------------------
+    best_s = np.empty(0, dtype=np.float32)
+    best_i = np.empty(0, dtype=np.int64)
+    best_b = np.empty(
+        0, dtype=np.float32
+    )  # list (centroid) score of each shortlisted row
     scanned = 0
-
-    fd_codes = os.open(db.codes_path, os.O_RDONLY)
+    fd = os.open(db.codes_path, os.O_RDONLY)
     try:
-        for off, length, base_score in zip(
-            probed_offsets, probed_lengths, probed_basescores
-        ):
-            length = int(length)
-            if length == 0:
-                continue  # empty cluster: nothing to scan
-
-            pos = int(off)
-            remaining = length
-            while remaining > 0:
-                take = min(SCAN_CHUNK_ROWS, remaining)
-                buf = pread(fd_codes, take * PQ_CODE_BYTES, pos * PQ_CODE_BYTES)
-                bytes_read += len(buf)
-                codes = np.frombuffer(buf, dtype=np.uint8).reshape(take, M_SUBSPACES)
-
-                # Sum the 16 LUT entries per row -> approximate residual score.
-                # Accumulating one subspace at a time avoids the large
-                # (take x 16) float64 temporary that fancy indexing creates.
-                res_scores = np.zeros(take, dtype=np.float32)
-                for m in range(M_SUBSPACES):
-                    res_scores += lut[m, codes[:, m]]
-                dist_bytes += take * M_SUBSPACES
-
-                # Final approximate score = child centroid score + residual.
-                chunk_scores = base_score + res_scores
-                chunk_idx = np.arange(pos, pos + take, dtype=np.int64)
-
-                if best_scores.size:
-                    merged_scores = np.concatenate((best_scores, chunk_scores))
-                    merged_idx = np.concatenate((best_idx, chunk_idx))
+        for batch in _batches(p_off, p_len, p_base, SCAN_CHUNK_ROWS):
+            parts = []
+            region_start = region_end = None
+            for off, ln, _ in batch:  # coalesce physically adjacent lists
+                if region_end == off:
+                    region_end += ln
                 else:
-                    merged_scores = chunk_scores
-                    merged_idx = chunk_idx
+                    if region_start is not None:
+                        parts.append(
+                            pread(
+                                fd,
+                                (region_end - region_start) * PQ_CODE_BYTES,
+                                region_start * PQ_CODE_BYTES,
+                            )
+                        )
+                    region_start, region_end = off, off + ln
+            parts.append(
+                pread(
+                    fd,
+                    (region_end - region_start) * PQ_CODE_BYTES,
+                    region_start * PQ_CODE_BYTES,
+                )
+            )
+            raw = b"".join(parts)
+            bytes_read += len(raw)
+            lens = np.fromiter((b[1] for b in batch), dtype=np.int64, count=len(batch))
+            offs = np.fromiter((b[0] for b in batch), dtype=np.int64, count=len(batch))
+            bases = np.fromiter(
+                (b[2] for b in batch), dtype=np.float32, count=len(batch)
+            )
+            n = int(lens.sum())
+            codes = np.frombuffer(raw, dtype=np.uint8).reshape(n, M_SUBSPACES)
 
-                if merged_scores.size > R:
-                    keep = np.argpartition(-merged_scores, R - 1)[:R]
-                    merged_scores = merged_scores[keep]
-                    merged_idx = merged_idx[keep]
+            base_rows = np.repeat(bases, lens)
+            scores = base_rows.copy()
+            for m in range(M_SUBSPACES):
+                scores += lut[m, codes[:, m]]
+            dist_bytes += n * PQ_SCAN_CMP_BYTES
+            pos = np.arange(n, dtype=np.int64) + np.repeat(
+                offs - (np.cumsum(lens) - lens), lens
+            )
 
-                best_scores = merged_scores
-                best_idx = merged_idx
-                scanned += take
-                pos += take
-                remaining -= take
+            if best_s.size >= R:  # only rows that can enter the top-R matter
+                keep = scores > best_s.min()
+                scores, pos, base_rows = scores[keep], pos[keep], base_rows[keep]
+            ms = np.concatenate((best_s, scores))
+            mi = np.concatenate((best_i, pos))
+            mb = np.concatenate((best_b, base_rows))
+            if ms.size > R:
+                k = np.argpartition(-ms, R - 1)[:R]
+                ms, mi, mb = ms[k], mi[k], mb[k]
+            best_s, best_i, best_b = ms, mi, mb
+            scanned += n
     finally:
-        os.close(fd_codes)
+        os.close(fd)
 
     if scanned == 0:
-        log("Step 5/7: no candidate codes found; returning empty result")
         return [], int(bytes_read), int(dist_bytes)
 
-    log(f"Step 5/7: scanned PQ codes for {scanned} candidates")
+    # 6. int8 refine: re-score the PQ shortlist with 64-byte int8 vectors --------
+    # (positions are in list order, same as codes.u8, so no id lookup is needed yet)
+    srt = np.argsort(best_i)
+    best_i, best_b = best_i[srt], best_b[srt]
+    if refine:
+        qp = (
+            q_rot / vec8_scale
+        )  # query expressed in the int8 grid of the stored residuals
+        t = 127.0 / (float(np.max(np.abs(qp))) + 1e-12)
+        q8 = np.clip(np.rint(qp * t), -127, 127).astype(np.float32)
+        x8 = np.empty((len(best_i), DIMENSION), dtype=np.int8)
+        fd = os.open(db.vec8_path, os.O_RDONLY)
+        try:
+            for i, p in enumerate(best_i):
+                buf = pread(fd, DIMENSION * INT8_BYTES, int(p) * DIMENSION * INT8_BYTES)
+                bytes_read += len(buf)
+                x8[i] = np.frombuffer(buf, dtype=np.int8)
+        finally:
+            os.close(fd)
+        # score = q.centroid (already known from the coarse scan) + q.residual (int8 x int8)
+        approx = best_b + (x8.astype(np.float32) @ q8) / np.float32(t)
+        dist_bytes += len(best_i) * VEC8_CMP_BYTES
+        R2 = int(max(r2_floor, r2_slope * n_probe))
+        if len(best_i) > R2:
+            keep = np.sort(np.argpartition(-approx, R2 - 1)[:R2])
+            best_i = best_i[keep]
 
-    # 6. Fetch Shortlist Row IDs
-    # best_scores/best_idx already hold the R best approximate candidates.
-    actual_R = len(best_scores)
-    shortlist_abs_idx = best_idx
-
-    shortlist_abs_idx.sort()  # sort positions to read IDs efficiently
-    r_ids = np.empty(actual_R, dtype=np.uint32)
-
-    # ids.u32 stores original row IDs at the same positions as codes.u8.
-    fd_ids = os.open(db.ids_path, os.O_RDONLY)
+    # 7. shortlist row ids (only for rows that reach the exact stage) -----------
+    r_ids = np.empty(len(best_i), dtype=np.uint32)
+    fd = os.open(db.ids_path, os.O_RDONLY)
     try:
-        for i, abs_pos in enumerate(shortlist_abs_idx):
-            buf = pread(fd_ids, ROW_ID_BYTES, int(abs_pos) * ROW_ID_BYTES)
-            bytes_read += ROW_ID_BYTES
+        for i, p in enumerate(best_i):
+            buf = pread(fd, ROW_ID_BYTES, int(p) * ROW_ID_BYTES)
+            bytes_read += len(buf)
             r_ids[i] = np.frombuffer(buf, dtype=np.uint32)[0]
     finally:
-        os.close(fd_ids)
+        os.close(fd)
 
-    log(f"Step 6/7: fetched {actual_R} shortlist row IDs")
-
-    # 7. Exact Re-ranking
-    # Pull the R raw vectors and compute true cosine similarity so the final
-    # ordering is exact even though candidate generation was not.
-    r_ids.sort()  # sort true row IDs for forward disk seeks in the raw db
-    raw_vecs = np.empty((actual_R, DIMENSION), dtype=np.float32)
-
-    fd_db = os.open(db.db_path, os.O_RDONLY)
+    # 8. exact float32 re-rank ---------------------------------------------------
+    r_ids.sort()
+    vecs = np.empty((len(r_ids), DIMENSION), dtype=np.float32)
+    fd = os.open(db.db_path, os.O_RDONLY)
     try:
-        for i, r_id in enumerate(r_ids):
-            buf = pread(fd_db, ROW_BYTES, int(r_id) * ROW_BYTES)
-            bytes_read += ROW_BYTES
-            raw_vecs[i] = np.frombuffer(buf, dtype=np.float32)
+        for i, rid in enumerate(r_ids):
+            buf = pread(fd, ROW_BYTES, int(rid) * ROW_BYTES)
+            bytes_read += len(buf)
+            vecs[i] = np.frombuffer(buf, dtype=np.float32)
     finally:
-        os.close(fd_db)
-
-    norms = np.linalg.norm(raw_vecs, axis=1) + 1e-12
-    exact_scores = (raw_vecs @ q_norm) / norms
-    dist_bytes += actual_R * ROW_BYTES
-
-    # lexsort: primary key -exact_scores (descending), tie-break by row ID.
-    order = np.lexsort((r_ids, -exact_scores))[:top_k]
-    result = [int(r_ids[i]) for i in order]
-
-    log(f"Step 7/7: exact re-ranked {actual_R} vectors -> returning {len(result)} IDs")
-    return result, int(bytes_read), int(dist_bytes)
+        os.close(fd)
+    exact = (vecs @ q_norm) / (np.linalg.norm(vecs, axis=1) + 1e-12)
+    dist_bytes += len(r_ids) * RERANK_CMP_BYTES
+    top = np.lexsort((r_ids, -exact))[:top_k]  # ties -> lower row id
+    return [int(r_ids[i]) for i in top], int(bytes_read), int(dist_bytes)
 
 
-def retrieve(
-    db, queries: np.ndarray, n_probe: int, top_k: int = 10
-) -> tuple[list[list[int]], int, int]:
+def retrieve(db, queries, n_probe: int, top_k: int = 10):
     """Runs retrieve_one per query and sums the two cost counters."""
-    queries = np.atleast_2d(np.asarray(queries, dtype=np.float32)) # ensure 2D
-    results = []
-    total_bytes_read = 0
-    total_dist_bytes = 0
-    for query in queries:
-        result, bytes_read, dist_bytes = retrieve_one(db, query, n_probe, top_k)
-        results.append(result)
-        total_bytes_read += bytes_read
-        total_dist_bytes += dist_bytes
-    return results, total_bytes_read, total_dist_bytes
+    queries = np.atleast_2d(np.asarray(queries, dtype=np.float32))
+    results, tb, td = [], 0, 0
+    for q in queries:
+        r, b, d = retrieve_one(db, q, n_probe, top_k)
+        results.append(r)
+        tb += b
+        td += d
+    return results, tb, td

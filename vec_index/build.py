@@ -1,12 +1,20 @@
-"""Offline index construction (Experiment 2 pipeline)."""
+"""Offline index construction.
+
+Changes vs. the original build (see notes at each marker):
+  [FIX-1] OPQ is trained on a SHUFFLED sample (it used the first 200k rows of an
+          index-sorted sample = the first ~1.3M rows of an alphabetically sorted file).
+  [FIX-2] The residual-PQ sample is drawn uniformly from every build batch (it used the
+          first 1,000,000 rows of the file).
+  [OPT-1] The PQ codebook is stored as float16 (halves the per-query codebook read);
+          codes are produced with the float16-rounded codebook so storage == training.
+  [FIX-3] Small-DB cluster counts scale like the 20M configuration (~610 rows/list),
+          and the index directory is created if missing.
+An optional ``db._cfg`` dict overrides sizes for scaled-down experiments."""
 
 from __future__ import annotations
-
 import os
-
 import numpy as np
 from scipy.cluster.vq import kmeans2
-
 from .config import (
     BUILD_BATCH_SIZE,
     CHILD_DTYPE,
@@ -15,181 +23,91 @@ from .config import (
     OPQ_ITERS,
     OPQ_KMEANS_ITERS,
     OPQ_SAMPLE_ROWS,
+    RES_SAMPLE_ROWS,
     PQ_CODE_BYTES,
     PQ_CODEBOOK_SIZE,
     SUB_DIM,
 )
-from .progress import step_logger
 
 
 def train_opq(
     sample_vectors,
     num_subspaces=16,
-    K=256,  # The number of clusters (centroids) allowed per subspace.
+    K=256,
     opq_iters=10,
     init_rotation=None,
     seed=42,
     kmeans_iters=15,
 ):
-    """Learn an orthogonal rotation that aligns the space with PQ subspaces.
-
-    OPQ alternates between two steps:
-
-      1. Quantize the rotated data with one K-entry codebook per subspace.
-      2. Solve the orthogonal Procrustes problem for the rotation that best
-         maps the original data onto its own quantized reconstruction.
-
-    The resulting rotation spreads quantization error evenly across subspaces,
-    which is what the residual PQ stage later benefits from. ``init_rotation``
-    lets the refinement start from a sensible basis (e.g. a variance-balanced
-    PCA rotation) instead of the identity.
-
-    Returns the rotation ``R`` (D x D) and the last iteration's codebooks
-    (``num_subspaces`` x K x D/``num_subspaces``).
-    """
-    D = sample_vectors.shape[1]  # number of dimensions
-    d_sub = D // num_subspaces  # number of dimensions per subspace
-
-    # serves as a critical hardware optimization boundary. It guarantees that the raw memory
-    # block is perfectly aligned for CPU cache architectures and SIMD vector instructions before
-    # the mathematically intense OPQ loop begins.
-    X = np.ascontiguousarray(
-        sample_vectors, dtype=np.float32
-    )  # make sure the sample vectors are in contiguous memory and of type float32
-
-    if init_rotation is None:
-        R = np.eye(D, dtype=np.float32)
-    else:
-        R = np.asarray(init_rotation, dtype=np.float32)
-
+    D = sample_vectors.shape[1]
+    d_sub = D // num_subspaces
+    X = np.ascontiguousarray(sample_vectors, dtype=np.float32)
+    R = (
+        np.eye(D, dtype=np.float32)
+        if init_rotation is None
+        else np.asarray(init_rotation, dtype=np.float32)
+    )
     X_proj = X @ R
     codebooks = np.zeros((num_subspaces, K, d_sub), dtype=np.float32)
-
     for _ in range(opq_iters):
         X_quantized = np.empty_like(X_proj)
-
         for m in range(num_subspaces):
-            sl = slice(
-                m * d_sub, (m + 1) * d_sub
-            )  # slice the subspace dimensions for the m-th subspace
+            sl = slice(m * d_sub, (m + 1) * d_sub)
             centroids, labels = kmeans2(
-                X_proj[:, sl],
-                K,
-                minit="points",
-                iter=kmeans_iters,
-                seed=seed + m,
+                X_proj[:, sl], K, minit="points", iter=kmeans_iters, seed=seed + m
             )
-            codebooks[m] = centroids  # store the centroids for the m-th subspace
-            X_quantized[:, sl] = centroids[
-                labels
-            ]  # reconstruct the quantized vectors for the m-th subspace
-
-        # Orthogonal Procrustes: closest rotation mapping X onto its
-        # quantized reconstruction (right-multiply convention: X @ R).
+            codebooks[m] = centroids
+            X_quantized[:, sl] = centroids[labels]
         U, _, Vt = np.linalg.svd(X.T @ X_quantized, full_matrices=False)
-
-        # Building the Perfect Rotation: A mathematical theorem proves that if you take
-        # the U and V.T matrices from the SVD of X.T @ X_quantized and multiply them together
-        # (U V.T), the result is the absolute closest orthogonal matrix to the original correlation matrix.
         R = (U @ Vt).astype(np.float32)
         X_proj = X @ R
-
     return R, codebooks
 
 
-def build_index(db) -> None:
-    """
-    Builds the whole index from scratch in 8 steps:
-
-      1. Sample rows from the DB file.
-      2. PCA rotation: rebalance variance across the 16 subspaces.
-      3. Level-1 k-means -> K1 "super" centroids.
-      4. Level-2 k-means -> K2 "child" centroids per super cluster,
-         then quantize both levels to int8 (space saving).
-      5. Assign every row to its best child (searching the top 3 supers).
-      6. Train a residual PQ codebook on (vector - assigned centroid).
-      7. Encode every row's residual into 16 PQ code bytes.
-      8. Counting-sort codes+IDs by child cluster onto disk so a query
-         can scan a cluster's block sequentially.
-    """
-    log = step_logger("build")
-
+def build_index(db):
+    cfg = getattr(db, "_cfg", {})
     num_records = db._get_num_records()
-    rng = np.random.default_rng(42)  # fixed seed -> reproducible builds
-
-    # Scale down cluster counts if running on the tiny 10k test DB
+    rng = np.random.default_rng(42)
     if num_records >= 10_000_000:
-        # Full-size DB: 256 supers * 128 children = 32,768 lists,
-        # and a 3M-row sample keeps k-means tractable.
         K1, K2 = 256, 128
         sample_size = 3_000_000
     else:
-        # Small DB: keep clusters proportional (~1 per 1000 rows) so
-        # the sample isn't split into more cells than it has points.
-        K1, K2 = max(2, num_records // 1000), max(2, num_records // 1000)
-        sample_size = min(num_records, 100_000)
-
-    K_total = K1 * K2  # flat index = super * K2 + child
-
-    log(
-        f"Step 0: Build started -> K1={K1}, K2={K2}, "
-        f"sample={sample_size}, records={num_records}"
-    )
-
-    # --- Step 1: Random Sampling Across Whole File ---
-    # Sorted indices -> reads walk the memmap roughly forward (fewer seeks).
+        # [FIX-3] keep ~610 rows per list and K1 = 2*K2, exactly like 256 x 128 at 20M rows.
+        K2 = max(2, int(round((num_records / 1220) ** 0.5)))
+        K1 = 2 * K2
+        sample_size = min(num_records, max(100_000, int(0.15 * num_records)))
+    K1, K2 = cfg.get("K1", K1), cfg.get("K2", K2)
+    sample_size = cfg.get("sample_size", sample_size)
+    opq_rows_cfg = cfg.get("opq_rows", OPQ_SAMPLE_ROWS)
+    res_rows_cfg = cfg.get("res_rows", RES_SAMPLE_ROWS)
+    K_total = K1 * K2
     sample_idx = np.sort(rng.choice(num_records, size=sample_size, replace=False))
-
-    # Map the whole DB into memory without copying it (OS pages it in on demand).
     db_mmap = np.memmap(
         db.db_path, dtype=np.float32, mode="r", shape=(num_records, DIMENSION)
     )
-
-    # Pull the sample in chunks to avoid a giant fancy-index allocation.
     sample = np.empty((sample_size, DIMENSION), dtype=np.float32)
-    chunk_s = 50_000
-    for i in range(0, sample_size, chunk_s):
-        sl = sample_idx[i : i + chunk_s]  # slice of sample indices for this chunk
-        sample[i : i + len(sl)] = db_mmap[
-            sl
-        ]  # read the corresponding rows from the memmap into the sample array
-
-    # Normalize sample
+    for i in range(0, sample_size, 50_000):
+        sl = sample_idx[i : i + 50_000]
+        sample[i : i + len(sl)] = db_mmap[sl]
     sample /= np.linalg.norm(sample, axis=1, keepdims=True) + 1e-12
-    log(f"Step 1/8: sampled {sample_size} rows and normalized them")
+    # [FIX-1] sample_idx is sorted, so row i of `sample` is the i-th row of the FILE
+    # (alphabetical order). Shuffle so every prefix, e.g. sample[:opq_rows], is uniform.
+    sample = sample[rng.permutation(sample_size)]
 
-    # --- Step 2: PCA + OPQ Rotation (Variance Balancing + PQ Alignment) ---
-    # PCA finds the directions of maximum spread. Rotating the data into
-    # them means later quantization error is spread evenly instead of
-    # being wasted on near-zero (low-variance) dimensions.
     cov = np.cov(sample, rowvar=False)
     eigenvalues, eigenvectors = np.linalg.eigh(cov)
-
-    # Sort axes by descending variance
     idx_desc = np.argsort(eigenvalues)[::-1]
     eigenvectors = eigenvectors[:, idx_desc]
     eigenvalues = eigenvalues[idx_desc]
-
-    # Greedily assign axes to the 16 subspaces to balance variance
-    # (each of the 4-dim chunks ends up with roughly equal total variance,
-    #  so a single PQ codebook resolution works well for every chunk).
     sub_variances = np.zeros(M_SUBSPACES)
     sub_axes = [[] for _ in range(M_SUBSPACES)]
     for i in range(DIMENSION):
-        target_sub = np.argmin(sub_variances)  # least-loaded subspace
-        sub_axes[target_sub].append(i)
-        sub_variances[target_sub] += eigenvalues[i]
-
-    # `perm` reorders the 64 PCA axes so consecutive groups of 4 land in
-    # the same subspace; rot_matrix maps original -> rotated coordinates.
+        t = np.argmin(sub_variances)
+        sub_axes[t].append(i)
+        sub_variances[t] += eigenvalues[i]
     perm = np.concatenate(sub_axes)
     rot_matrix = eigenvectors[:, perm].astype(np.float32)
-
-    # Refine the PCA basis with OPQ: alternate between PQ-quantizing the
-    # rotated sample and re-solving for the rotation that best reconstructs
-    # it. The variance-balanced PCA matrix is only the starting point, so the
-    # final rotation is both balanced and aligned with the PQ subspaces.
-    opq_rows = min(sample_size, OPQ_SAMPLE_ROWS)
+    opq_rows = min(sample_size, opq_rows_cfg)
     rot_matrix, _ = train_opq(
         sample[:opq_rows],
         num_subspaces=M_SUBSPACES,
@@ -200,26 +118,12 @@ def build_index(db) -> None:
         kmeans_iters=OPQ_KMEANS_ITERS,
     )
     sample = sample @ rot_matrix
-    log(
-        f"Step 2/8: PCA-initialized OPQ rotation trained on {opq_rows} rows "
-        f"({OPQ_ITERS} iterations)"
-    )
 
-    # --- Step 3 & 4: Two-Level Clustering & int8 Quantization ---
-    # Level 1: partition the sample into K1 coarse "super" clusters.
     super_c, super_labels = kmeans2(sample, K1, iter=20, minit="points", seed=42)
     super_c = super_c.astype(np.float32)
-
-    # Normalize centroids so cosine similarity == plain dot product.
     super_c /= np.linalg.norm(super_c, axis=1, keepdims=True) + 1e-12
-
-    # Reassign exactly using dot product
-    # (kmeans2's final labels can drift from the normalized centroids).
     super_labels = np.argmax(sample @ super_c.T, axis=1)
-    log(f"Step 3/8: level-1 k-means trained {K1} super centroids")
 
-    # Level 2: inside each super cluster, split into K2 finer "child"
-    # clusters. These are the lists rows are physically grouped into.
     child_c = np.empty((K1, K2, DIMENSION), dtype=np.float32)
     for c in range(K1):
         mask = super_labels == c
@@ -227,201 +131,137 @@ def build_index(db) -> None:
         if len(cell_vecs) >= K2:
             fc, _ = kmeans2(cell_vecs, K2, iter=15, minit="points", seed=42 + c)
         else:
-            # Not enough points to cluster properly -> fall back to
-            # sampling actual rows as centroids (with replacement).
             fc = sample[rng.choice(len(sample), size=K2, replace=True)].copy()
         fc /= np.linalg.norm(fc, axis=1, keepdims=True) + 1e-12
         child_c[c] = fc
 
-    # Global scale for int8 quantization
-    # One shared scale keeps every centroid in the same [-127, 127]
-    # grid, so a single multiplier dequantizes everything later.
     global_max = max(np.max(np.abs(super_c)), np.max(np.abs(child_c)))
     i8_scale = np.float32(127.0 / global_max)
-
     super_i8 = np.round(super_c * i8_scale).astype(np.int8)
     child_i8 = np.round(child_c * i8_scale).astype(np.int8)
-
+    os.makedirs(os.path.dirname(db.super_path) or ".", exist_ok=True)
     super_i8.tofile(db.super_path)
-    log(
-        f"Step 4/8: level-2 k-means trained {K_total} child centroids; "
-        f"quantized to int8 and wrote {db.super_path}"
-    )
 
-    # --- Step 5: Multi-Parent Assignment ---
-    # Scratch files: per-row child ID and PQ codes, written as memmaps
-    # because both are num_records-sized and don't fit comfortably in RAM.
     tmp_assign_path = db.db_path + ".tmp_assign"
     tmp_codes_path = db.db_path + ".tmp_codes"
-
+    tmp_vec8_path = db.db_path + ".tmp_vec8"
     assign_mmap = np.memmap(
         tmp_assign_path, dtype=np.int32, mode="w+", shape=(num_records,)
     )
     codes_mmap = np.memmap(
         tmp_codes_path, dtype=np.uint8, mode="w+", shape=(num_records, M_SUBSPACES)
     )
-    list_counts = np.zeros(K_total, dtype=np.int64)  # rows per child cluster
-
-    # Use 3 super-clusters for boundary-aware routing
-    # (a row near a super boundary may belong to a child of a neighbour,
-    #  so we score all 3*K2 candidate children, not just the nearest K2).
+    vec8_mmap = np.memmap(
+        tmp_vec8_path, dtype=np.int8, mode="w+", shape=(num_records, DIMENSION)
+    )
+    list_counts = np.zeros(K_total, dtype=np.int64)
     top_supers = min(3, K1)
-
-    # We will collect a 1M subsample of residuals to train the codebook
-    # (storing all 20M residuals would need as much RAM as the DB itself).
-    res_sample_size = min(num_records, 1_000_000)
+    res_sample_size = min(num_records, res_rows_cfg)
     res_sample = np.empty((res_sample_size, DIMENSION), dtype=np.float32)
     res_collected = 0
-
-    # Flatten (K1, K2, dim) -> (K_total, dim) so a child's flat index is
-    # simply super * K2 + local_child.
     child_c_flat = child_c.reshape(K_total, DIMENSION)
-
-    for start in range(0, num_records, BUILD_BATCH_SIZE):
-        end = min(start + BUILD_BATCH_SIZE, num_records)  # slice for this batch
-        vecs = np.array(db_mmap[start:end], dtype=np.float32)
-        vecs /= np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-12
-        vecs = vecs @ rot_matrix  # same normalize + rotate as at query time
-
-        # Find top 3 super-clusters
-        s_scores = vecs @ super_c.T  # (batch, K1) similarity scores
-        best_s = np.argpartition(-s_scores, top_supers - 1, axis=1)[:, :top_supers]
-
-        # Evaluate all children of those 3 supers
-        f_ids = np.empty(end - start, dtype=np.int32)
-        for i in range(end - start):
-            c_idx = best_s[i]
-            # Expand the 3 chosen supers into their flat child indices:
-            # [s*K2, s*K2+1, ..., s*K2+K2-1] for each super.
-            c_child_idx = (c_idx[:, None] * K2 + np.arange(K2)).flatten()
-            c_child_centers = child_c_flat[c_child_idx]
-            best_local = np.argmax(vecs[i] @ c_child_centers.T)
-            f_ids[i] = c_child_idx[best_local]
-
-        assign_mmap[start:end] = f_ids  # write the assigned child IDs for this batch
-        list_counts += np.bincount(
-            f_ids, minlength=K_total
-        )  # update counts of rows per child cluster because we just assigned a batch of rows
-
-        # Collect residuals for PQ training because the residual PQ codebook is trained on (vector - assigned centroid).
-        need = res_sample_size - res_collected
-        if need > 0:
-            take = min(need, len(vecs))
-            # Dequantized centroid: child_i8 / i8_scale
-            assigned_centroids = (
-                child_i8.reshape(K_total, DIMENSION)[f_ids[:take]].astype(np.float32)
-                / i8_scale
-            )
-            # residual = rotated vector - its (dequantized) child centroid
-            res_sample[res_collected : res_collected + take] = (
-                vecs[:take] - assigned_centroids
-            )
-            res_collected += take
-
-    log(
-        f"Step 5/8: assigned all {num_records} rows to children; "
-        f"collected {res_collected} residuals"
-    )
-
-    # --- Step 6: Residual PQ Training ---
-    # Each of the 16 subspaces gets its own 256-centroid codebook (k-means
-    # over the 4-dim residual chunks), stored as (m, centroid, dim).
-    codebook = np.empty((M_SUBSPACES, PQ_CODEBOOK_SIZE, SUB_DIM), dtype=np.float32)
-    res_sample_sub = res_sample.reshape(res_sample_size, M_SUBSPACES, SUB_DIM)
-    for m in range(M_SUBSPACES):
-        cb, _ = kmeans2(
-            res_sample_sub[:, m, :],
-            PQ_CODEBOOK_SIZE,
-            iter=20,
-            minit="points",
-            seed=100 + m,
-        )
-        codebook[m] = cb.astype(np.float32)
-
-    # Write the bundled rotation, scale, and codebook
-    # (one file, fixed layout: 16384B matrix + 4B scale + 65536B codebook,
-    #  so a query can read it in a single sequential read).
-    with open(db.rot_cb_path, "wb") as f:
-        f.write(rot_matrix.tobytes())
-        f.write(i8_scale.tobytes())
-        f.write(codebook.tobytes())
-
-    log(
-        f"Step 6/8: residual PQ codebook trained "
-        f"({M_SUBSPACES}x{PQ_CODEBOOK_SIZE}); wrote {db.rot_cb_path}"
-    )
-
-    del res_sample, res_sample_sub  # free the residual sample before encoding
-
-    # --- Step 7: PQ Encoding ---
-    # Precompute squared codebook norms so the nearest-centroid search
-    # becomes ||cb||^2 - 2*(q.cb): one matmul instead of a full distance matrix.
-    cb_norms_sq = np.sum(codebook**2, axis=2)
-    
-    # Dequantize the assigned centroids once (not per batch).
-    child_f32 = child_i8.reshape(K_total, DIMENSION).astype(np.float32) / i8_scale
 
     for start in range(0, num_records, BUILD_BATCH_SIZE):
         end = min(start + BUILD_BATCH_SIZE, num_records)
         vecs = np.array(db_mmap[start:end], dtype=np.float32)
         vecs /= np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-12
         vecs = vecs @ rot_matrix
+        s_scores = vecs @ super_c.T
+        best_s = np.argpartition(-s_scores, top_supers - 1, axis=1)[:, :top_supers]
+        f_ids = np.empty(end - start, dtype=np.int32)
+        for i in range(end - start):
+            c_idx = best_s[i]
+            c_child_idx = (c_idx[:, None] * K2 + np.arange(K2)).flatten()
+            best_local = np.argmax(vecs[i] @ child_c_flat[c_child_idx].T)
+            f_ids[i] = c_child_idx[best_local]
+        assign_mmap[start:end] = f_ids
+        list_counts += np.bincount(f_ids, minlength=K_total)
+        # [FIX-2] take a uniform random share of EVERY batch (cumulative quota), not the
+        # first res_sample_size rows of the file.
+        target = int(round(res_sample_size * end / num_records))
+        take = min(target - res_collected, len(vecs))
+        if take > 0:
+            pick = np.sort(rng.choice(len(vecs), size=take, replace=False))
+            assigned = (
+                child_i8.reshape(K_total, DIMENSION)[f_ids[pick]].astype(np.float32)
+                / i8_scale
+            )
+            res_sample[res_collected : res_collected + take] = vecs[pick] - assigned
+            res_collected += take
 
-        f_ids = assign_mmap[start:end]
-        residuals = vecs - child_f32[f_ids]
+    # [OPT-2] int8 REFINE file stores the RESIDUAL (x - centroid), not the raw vector: raw
+    # vectors share a large common component, so int8 on them wastes its range on the mean and
+    # cannot separate close neighbours (measured: top-1600 caught 83% of true NNs vs 100%
+    # for the residual). One scale per dimension from the uniform residual sample.
+    amax = (
+        np.quantile(np.abs(res_sample[:500_000]), 0.9999, axis=0).astype(np.float32)
+        + 1e-6
+    )
+    vec8_scale = (127.0 / amax).astype(np.float32)
 
-        # Encode each 4-dim residual chunk with its own codebook -> 16 bytes/row.
+    codebook = np.empty((M_SUBSPACES, PQ_CODEBOOK_SIZE, SUB_DIM), dtype=np.float32)
+    rs = res_sample.reshape(res_sample_size, M_SUBSPACES, SUB_DIM)
+    for m in range(M_SUBSPACES):
+        cb, _ = kmeans2(
+            rs[:, m, :], PQ_CODEBOOK_SIZE, iter=20, minit="points", seed=100 + m
+        )
+        codebook[m] = cb.astype(np.float32)
+    # [OPT-1] store float16; encode with the SAME rounded values the query will read.
+    codebook16 = codebook.astype(np.float16)
+    codebook = codebook16.astype(np.float32)
+    with open(db.rot_cb_path, "wb") as f:
+        f.write(rot_matrix.tobytes())
+        f.write(i8_scale.tobytes())
+        f.write(codebook16.tobytes())
+        f.write(vec8_scale.tobytes())
+    del res_sample, rs
+
+    cb_norms_sq = np.sum(codebook**2, axis=2)
+    child_f32 = child_i8.reshape(K_total, DIMENSION).astype(np.float32) / i8_scale
+    for start in range(0, num_records, BUILD_BATCH_SIZE):
+        end = min(start + BUILD_BATCH_SIZE, num_records)
+        vecs = np.array(db_mmap[start:end], dtype=np.float32)
+        vecs /= np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-12
+        vecs = vecs @ rot_matrix
+        residuals = vecs - child_f32[assign_mmap[start:end]]
         res_sub = residuals.reshape(end - start, M_SUBSPACES, SUB_DIM)
         batch_codes = np.empty((end - start, M_SUBSPACES), dtype=np.uint8)
         for m in range(M_SUBSPACES):
             dots = res_sub[:, m, :] @ codebook[m].T
-            dists = cb_norms_sq[m][None, :] - 2.0 * dots
-            batch_codes[:, m] = np.argmin(dists, axis=1).astype(np.uint8)
-
+            batch_codes[:, m] = np.argmin(
+                cb_norms_sq[m][None, :] - 2.0 * dots, axis=1
+            ).astype(np.uint8)
         codes_mmap[start:end] = batch_codes
-
+        vec8_mmap[start:end] = np.clip(
+            np.rint(residuals * vec8_scale), -127, 127
+        ).astype(np.int8)
     assign_mmap.flush()
     codes_mmap.flush()
+    vec8_mmap.flush()
 
-    log(f"Step 7/8: encoded all {num_records} rows into {PQ_CODE_BYTES}-byte PQ codes")
-
-    # --- Step 8: Counting Sort Disk Write ---
-    # Physically group rows by child cluster so a query that probes a
-    # cluster reads one contiguous block instead of scattered rows.
-    # offsets[i] = where cluster i's block starts in codes/ids files.
     offsets = np.zeros(K_total + 1, dtype=np.int64)
     np.cumsum(list_counts, out=offsets[1:])
-
-    # Child metadata record: 64B centroid + 8B offset + 4B length.
     child_meta = np.zeros(K_total, dtype=CHILD_DTYPE)
     child_meta["centroid"] = child_i8.reshape(K_total, DIMENSION)
     child_meta["offset"] = offsets[:-1]
     child_meta["length"] = list_counts
     child_meta.tofile(db.child_path)
-
-    # Final on-disk layout, both sorted by cluster membership.
     codes_out = np.memmap(
-        db.codes_path,
-        dtype=np.uint8,
-        mode="w+",
-        shape=(num_records, M_SUBSPACES),
+        db.codes_path, dtype=np.uint8, mode="w+", shape=(num_records, M_SUBSPACES)
     )
     ids_out = np.memmap(db.ids_path, dtype=np.uint32, mode="w+", shape=(num_records,))
-
-    # Per-cluster write cursor; starts at each cluster's block offset.
+    vec8_out = np.memmap(
+        db.vec8_path, dtype=np.int8, mode="w+", shape=(num_records, DIMENSION)
+    )
     cursors = offsets[:-1].copy()
-
     for start in range(0, num_records, BUILD_BATCH_SIZE):
         end = min(start + BUILD_BATCH_SIZE, num_records)
         f_ids = np.array(assign_mmap[start:end])
         b_codes = np.array(codes_mmap[start:end])
+        b_vec8 = np.array(vec8_mmap[start:end])
         row_ids = np.arange(start, end, dtype=np.uint32)
-
-        # Stable sort so each cluster's rows stay in ascending row order.
         order = np.argsort(f_ids, kind="mergesort")
         sorted_f = f_ids[order]
-
-        # Write each cluster's slice of this batch to its block in one shot.
         unique_f, split_idx, counts = np.unique(
             sorted_f, return_index=True, return_counts=True
         )
@@ -429,18 +269,12 @@ def build_index(db) -> None:
             pos = cursors[u_f]
             codes_out[pos : pos + cnt] = b_codes[order[s_i : s_i + cnt]]
             ids_out[pos : pos + cnt] = row_ids[order[s_i : s_i + cnt]]
+            vec8_out[pos : pos + cnt] = b_vec8[order[s_i : s_i + cnt]]
             cursors[u_f] += cnt
-
     codes_out.flush()
     ids_out.flush()
-
-    # Drop the scratch memmaps and their temp files; the index now lives
-    # entirely in the sidecar files.
-    del codes_out, ids_out, assign_mmap, codes_mmap, db_mmap
+    vec8_out.flush()
+    del codes_out, ids_out, vec8_out, assign_mmap, codes_mmap, vec8_mmap, db_mmap
     os.remove(tmp_assign_path)
     os.remove(tmp_codes_path)
-
-    log(
-        f"Step 8/8: counting-sort write done -> {db.codes_path}, "
-        f"{db.ids_path}; index build complete"
-    )
+    os.remove(tmp_vec8_path)
