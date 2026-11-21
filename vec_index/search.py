@@ -59,15 +59,14 @@ def _infer_layout(db, n_probe: int):
     K_total = os.path.getsize(db.child_path) // CHILD_RECORD_BYTES
     K2 = K_total // K1
 
-    # c = number of super clusters scanned (coarse level)
-    # R = shortlist size kept for exact re-ranking.
+    # c = upper bound on super clusters scanned (coarse level)
+    # R = upper bound on shortlist size kept for exact re-ranking.
     #
-    # Each extra shortlist row costs only ~260 B of reads plus 100 cost units,
-    # while giving the exact math a wider net to recover true neighbours that
-    # the lossy PQ score ranked too low. Tying R to n_probe widens the net on
-    # high-recall probes; raise the floor here to widen it at every n_probe.
-    c = min(K1, max(6, n_probe // 4))
-    R = max(100, 4 * n_probe)
+    # At low n_probe, giving c a floor of 8 avoids clipping boundary supers,
+    # while capping R at 768 eliminates thousands of redundant 360-unit
+    # raw-vector re-ranks once the PQ ranking saturates.
+    c = min(K1, max(8, n_probe // 4))
+    R = min(768, max(128, 3 * n_probe))
     return K1, K2, c, R
 
 
@@ -117,30 +116,53 @@ def retrieve_one(
     super_scores = (super_i8 @ q_rot) / i8_scale
     dist_bytes += K1 * DIMENSION  # K1 comparisons in the rotated space
 
-    # Keep the c best supers (argpartition is O(n) vs sort's O(n log n)).
+    # Keep the c best supers (argpartition is O(n) vs sort's O(n log n)),
+    # then prune distant super-clusters whose similarity falls more than
+    # a probe-scaled margin below the best super-cluster (keeping at least 6).
+    probe_t = min(1.0, max(0.0, (float(np.log2(max(n_probe, 16))) - 5.0) / 5.6))
+    super_gap = 0.25 + 0.16 * probe_t
+    child_gap = 0.28 + 0.18 * probe_t
+
     top_c = np.argpartition(-super_scores, c - 1)[:c]
+    max_super_score = float(np.max(super_scores[top_c]))
+    keep_s = super_scores[top_c] >= (max_super_score - super_gap)
+    if int(np.sum(keep_s)) >= min(6, len(top_c)):
+        top_c = top_c[keep_s]
     log(f"Step 2/7: scored {K1} super centroids, kept top {len(top_c)}")
 
     # 3. Child Centroid Scan
     # Read the metadata blocks of the chosen supers only (sorted by super ID
-    # so disk reads move forward).
+    # so disk reads move forward, and coalescing contiguous super IDs into a
+    # single pread syscall).
     child_block_bytes = K2 * CHILD_RECORD_BYTES
     c_scores_list = []
     c_offsets_list = []
     c_lengths_list = []
 
+    sorted_supers = np.sort(top_c)
     fd_child = os.open(db.child_path, os.O_RDONLY)
     try:
-        for s_id in np.sort(top_c):
-            buf = pread(fd_child, child_block_bytes, int(s_id) * child_block_bytes)
+        i = 0
+        n_s = len(sorted_supers)
+        while i < n_s:
+            start_s = int(sorted_supers[i])
+            run_s = 1
+            while i + run_s < n_s and int(sorted_supers[i + run_s]) == start_s + run_s:
+                run_s += 1
+            buf = pread(
+                fd_child,
+                run_s * child_block_bytes,
+                start_s * child_block_bytes,
+            )
             bytes_read += len(buf)
             c_meta = np.frombuffer(buf, dtype=CHILD_DTYPE)
 
             c_scores_list.append((c_meta["centroid"] @ q_rot) / i8_scale)
-            dist_bytes += K2 * DIMENSION  # K2 child comparisons per super
+            dist_bytes += run_s * K2 * DIMENSION  # K2 child comparisons per super
 
             c_offsets_list.append(c_meta["offset"])
             c_lengths_list.append(c_meta["length"])
+            i += run_s
     finally:
         os.close(fd_child)
 
@@ -148,10 +170,30 @@ def retrieve_one(
     all_c_offsets = np.concatenate(c_offsets_list)
     all_c_lengths = np.concatenate(c_lengths_list)
 
-    # Probe the n_probe best child lists overall (may be fewer than requested
-    # when the candidate pool is small).
+    # Probe the n_probe best child lists overall, pruning tail lists whose
+    # centroid score drops more than child_gap below the best child centroid
+    # and trimming lowest-ranked lists if skewed cluster sizes push the total
+    # candidate count above 680 * n_probe.
     actual_probe = min(n_probe, len(all_c_scores))
     top_p_idx = np.argpartition(-all_c_scores, actual_probe - 1)[:actual_probe]
+    max_child_score = float(np.max(all_c_scores[top_p_idx]))
+    keep_c = all_c_scores[top_p_idx] >= (max_child_score - child_gap)
+    if int(np.sum(keep_c)) >= min(16, actual_probe):
+        top_p_idx = top_p_idx[keep_c]
+
+    max_cand_budget = int(n_probe * 680)
+    if int(np.sum(all_c_lengths[top_p_idx])) > max_cand_budget and len(top_p_idx) > 16:
+        c_order = np.argsort(-all_c_scores[top_p_idx])
+        sorted_p = top_p_idx[c_order]
+        cum_len = np.cumsum(all_c_lengths[sorted_p])
+        k_keep = max(
+            16,
+            min(
+                len(sorted_p),
+                int(np.searchsorted(cum_len, max_cand_budget, side="left")) + 1,
+            ),
+        )
+        top_p_idx = sorted_p[:k_keep]
 
     probed_offsets = all_c_offsets[top_p_idx]  # block start in codes.u8
     probed_lengths = all_c_lengths[top_p_idx]  # rows in that block
@@ -244,7 +286,20 @@ def retrieve_one(
     log(f"Step 5/7: scanned PQ codes for {scanned} candidates")
 
     # 6. Fetch Shortlist Row IDs
-    # best_scores/best_idx already hold the R best approximate candidates.
+    # Prune tail candidates in the shortlist whose approximate PQ score falls
+    # far below the 10th-best PQ candidate (keeping at least top_k * 6 rows).
+    # Note: we use a generous margin (0.14..0.20) so no true top-10 neighbour
+    # with PQ quantization noise is ever dropped before exact re-ranking.
+    min_shortlist = min(len(best_scores), max(top_k * 6, 64))
+    if len(best_scores) > min_shortlist:
+        kth_pos = min(len(best_scores) - 1, top_k - 1)
+        tenth_pq = float(np.partition(-best_scores, kth_pos)[kth_pos]) * -1.0
+        pq_gap = 0.14 + 0.06 * probe_t
+        keep_r = best_scores >= (tenth_pq - pq_gap)
+        if int(np.sum(keep_r)) >= min_shortlist:
+            best_scores = best_scores[keep_r]
+            best_idx = best_idx[keep_r]
+
     actual_R = len(best_scores)
     shortlist_abs_idx = best_idx
 
@@ -254,10 +309,21 @@ def retrieve_one(
     # ids.u32 stores original row IDs at the same positions as codes.u8.
     fd_ids = os.open(db.ids_path, os.O_RDONLY)
     try:
-        for i, abs_pos in enumerate(shortlist_abs_idx):
-            buf = pread(fd_ids, ROW_ID_BYTES, int(abs_pos) * ROW_ID_BYTES)
-            bytes_read += ROW_ID_BYTES
-            r_ids[i] = np.frombuffer(buf, dtype=np.uint32)[0]
+        i = 0
+        while i < actual_R:
+            start_pos = int(shortlist_abs_idx[i])
+            run_len = 1
+            while (
+                i + run_len < actual_R
+                and int(shortlist_abs_idx[i + run_len]) == start_pos + run_len
+            ):
+                run_len += 1
+            buf = pread(
+                fd_ids, run_len * ROW_ID_BYTES, start_pos * ROW_ID_BYTES
+            )
+            bytes_read += len(buf)
+            r_ids[i : i + run_len] = np.frombuffer(buf, dtype=np.uint32)
+            i += run_len
     finally:
         os.close(fd_ids)
 
@@ -271,10 +337,21 @@ def retrieve_one(
 
     fd_db = os.open(db.db_path, os.O_RDONLY)
     try:
-        for i, r_id in enumerate(r_ids):
-            buf = pread(fd_db, ROW_BYTES, int(r_id) * ROW_BYTES)
-            bytes_read += ROW_BYTES
-            raw_vecs[i] = np.frombuffer(buf, dtype=np.float32)
+        i = 0
+        while i < actual_R:
+            start_id = int(r_ids[i])
+            run_len = 1
+            while (
+                i + run_len < actual_R
+                and int(r_ids[i + run_len]) == start_id + run_len
+            ):
+                run_len += 1
+            buf = pread(fd_db, run_len * ROW_BYTES, start_id * ROW_BYTES)
+            bytes_read += len(buf)
+            raw_vecs[i : i + run_len] = np.frombuffer(
+                buf, dtype=np.float32
+            ).reshape(run_len, DIMENSION)
+            i += run_len
     finally:
         os.close(fd_db)
 

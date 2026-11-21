@@ -57,4 +57,4 @@ OPQ_SAMPLE_ROWS = 200_000
 
 # Rows processed per pass while assigning, encoding and writing the index;
 # bounds peak build memory independently of the database size.
-BUILD_BATCH_SIZE = 200_000
+BUILD_BATCH_SIZE = 100_000

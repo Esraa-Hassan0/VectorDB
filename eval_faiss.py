@@ -93,7 +93,7 @@ if __name__ == "__main__":
     query_text = sys.argv[1] if len(sys.argv) > 1 else "I am so in love with you."
     n_probe = int(sys.argv[2]) if len(sys.argv) > 2 else 128
     db_path = sys.argv[3] if len(sys.argv) > 3 else "OpenSubtitles_en_20M_emb_64.dat"
-    text_path = sys.argv[4] if len(sys.argv) > 4 else "train_sentences.txt"
+    text_path = sys.argv[4] if len(sys.argv) > 4 else "OpenSubtitles_en_20M_sorted.txt"
 
     if not os.path.exists(db_path):
         print(f"Error: Could not find '{db_path}'")

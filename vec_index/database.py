@@ -20,6 +20,35 @@ from .storage import pread
 
 
 class VecDB:
+    @staticmethod
+    def _index_base(database_file_path, index_file_path=None) -> str:
+        """Path prefix shared by all sidecar files for this DB.
+
+        With no explicit index path, sidecars are derived from the DB path and
+        always placed in `generated_index/` (e.g.
+        generated_index/OpenSubtitles_en_20M_emb_64.dat.super.i8).
+        """
+        base = index_file_path if index_file_path is not None else database_file_path
+        return os.path.join("generated_index", os.path.basename(base))
+
+    @staticmethod
+    def index_exists(database_file_path, index_file_path=None) -> bool:
+        """True when a complete index (all five sidecars) is already on disk.
+
+        Callers use this to decide between loading an existing index and paying
+        for a full rebuild; a partially written index (interrupted build) counts
+        as absent, so it gets rebuilt instead of failing halfway through a load.
+        """
+        base = VecDB._index_base(database_file_path, index_file_path)
+        suffixes = (
+            ROT_CODEBOOK_SUFFIX,
+            SUPER_SUFFIX,
+            CHILD_SUFFIX,
+            CODES_SUFFIX,
+            IDS_SUFFIX,
+        )
+        return all(os.path.exists(base + suffix) for suffix in suffixes)
+
     def __init__(
         self,
         database_file_path="OpenSubtitles_en_20M_emb_64.dat",
@@ -27,12 +56,7 @@ class VecDB:
         new_db=True,
     ) -> None:
         self.db_path = database_file_path
-        # If no separate index path is given, all index sidecar files are
-        # derived from the DB path itself (e.g. OpenSubtitles_en_20M_emb_64.dat.super.i8).
-        base = index_file_path if index_file_path is not None else database_file_path
-        base = os.path.join(
-            "generated_index", os.path.basename(base)
-        )  # add to a generated_index dir
+        base = self._index_base(database_file_path, index_file_path)
         # Sidecar files produced by the build pipeline:
         #   .rot_codebook.f32 -> rotation matrix (64x64) + int8 scale + PQ codebook
         #   .super.i8         -> level-1 (super) centroids, quantized to int8
