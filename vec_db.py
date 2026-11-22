@@ -29,6 +29,7 @@ Run `python vec_db.py` to self-audit that `bytes_read` matches real OS reads.
 from __future__ import annotations
 
 import os
+from typing import List
 
 import numpy as np
 
@@ -180,8 +181,69 @@ __all__ = [
     "tracked_bytes",
 ]
 
+C = 100  # exchange rate between computation and bytes
+
+
+def total_cost(bytes_read: int, dist_bytes: int) -> float:
+    """cost = bytes_read + C * dist_bytes / 256"""
+    return bytes_read + C * dist_bytes / FLOAT32_VECTOR_BYTES
+
+
+def recall_at_k(results: List[List[int]], truth: List[List[int]]) -> float:
+    """Mean fraction of the true top-k found, averaged over queries."""
+    hits = [len(set(r) & set(t)) / len(t) for r, t in zip(results, truth)]
+    return float(np.mean(hits))
+
 
 if __name__ == "__main__":
-    from vec_index.cli import main
+    import resource
+    import time
 
-    raise SystemExit(main())
+    db_path = "OpenSubtitles_en_20M_emb_64.dat"
+    test_path = "test_1234_500_emb_64.dat"
+    gt_cache_path = f"gt_cache_{os.path.basename(test_path)}.npy"
+    n_probes = (32, 48, 64, 112, 256, 1024, 4000)
+
+    if not os.path.exists(db_path):
+        raise SystemExit(f"Error: Could not find database '{db_path}'")
+    if not os.path.exists(test_path):
+        raise SystemExit(f"Error: Could not find test queries '{test_path}'")
+
+    needs_build = not VecDB.index_exists(db_path)
+    db = VecDB(database_file_path=db_path, new_db=needs_build)
+
+    test_size = os.path.getsize(test_path) // ROW_BYTES
+    Q = np.array(
+        np.memmap(test_path, dtype=np.float32, mode="r", shape=(test_size, DIMENSION)),
+        dtype=np.float32,
+        copy=True,
+    )
+
+    if os.path.exists(gt_cache_path):
+        truth = np.load(gt_cache_path).tolist()
+    else:
+        raise SystemExit(
+            f"Error: Ground-truth cache '{gt_cache_path}' not found. "
+            "Run eval_test_set.py once to generate it."
+        )
+
+    print(f"Benchmarking {test_size} queries from '{test_path}' against '{db_path}'\n")
+    print(
+        f"{'n_probe':>8} | {'Avg Recall@10':>13} | {'Avg Cost/Query':>16} | "
+        f"{'v=10log10(cost)':>15} | {'Avg Latency':>12} | {'Peak Memory':>12}"
+    )
+    print("-" * 92)
+
+    for p in n_probes:
+        t0 = time.time()
+        res, b, d = db.retrieve(Q, p, 10)
+        elapsed_ms = (time.time() - t0) * 1000.0
+        avg_cost = total_cost(b, d) / test_size
+        v = 10.0 * np.log10(max(avg_cost, 1e-12))
+        rec = recall_at_k(res, truth)
+        avg_lat = elapsed_ms / test_size
+        peak_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        print(
+            f"{p:>8d} | {rec:>13.4f} | {avg_cost:>16,.2f} | "
+            f"{v:>15.4f} | {avg_lat:>9.2f} ms | {peak_kb:>9,d} KB"
+        )
