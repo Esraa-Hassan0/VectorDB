@@ -90,7 +90,7 @@ def faiss_chunked_search(
 
 if __name__ == "__main__":
     # Usage: python eval_faiss.py [<query_text>] [n_probe] [db_path] [text_path]
-    query_text = sys.argv[1] if len(sys.argv) > 1 else "I am so in love with you."
+    query_text = sys.argv[1] if len(sys.argv) > 1 else "Are you fluent in French?"
     n_probe = int(sys.argv[2]) if len(sys.argv) > 2 else 128
     db_path = sys.argv[3] if len(sys.argv) > 3 else "OpenSubtitles_en_20M_emb_64.dat"
     text_path = sys.argv[4] if len(sys.argv) > 4 else "OpenSubtitles_en_20M_sorted.txt"

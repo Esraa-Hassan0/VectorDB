@@ -18,10 +18,10 @@ def get_peak_memory_kb() -> int:
 
 
 def get_index_size_mb(db_path: str) -> float:
-    """Sums the size of the base database and all generated index files."""
-    total_bytes = 0
-    for f in glob.glob(f"{db_path}*"):
-        total_bytes += os.path.getsize(f)
+    """Sums the size of all generated index files for the given database."""
+    index_dir = os.path.join("generated_index")
+    pattern = os.path.join(index_dir, os.path.basename(db_path) + "*")
+    total_bytes = sum(os.path.getsize(f) for f in glob.glob(pattern))
     return total_bytes / (1024 * 1024)
 
 
