@@ -179,7 +179,7 @@ actually requested from the OS (`AUDIT PASS` / `AUDIT FAIL`).
 
 ```bash
 # Single query: recall@10 vs. exact chunked Faiss scan
-python eval_faiss.py "I am so in love with you." 128 \
+python eval_faiss.py "Are you fluent in French?" 128 \
     OpenSubtitles_en_20M_emb_64.dat OpenSubtitles_en_20M_sorted.txt
 
 # Batch: average recall, cost, score, latency, peak RAM, index size
@@ -204,11 +204,10 @@ memory measurement reflects only retrieval.
 
 ```text
 adb_project_generate_dataset.py   dataset + held-out test generation
-vec_db.py                         public VecDB entry point (also self-audit CLI)
+vec_db.py                         public VecDB entry point (defines the VecDB facade, self-audit CLI)
 vec_index/
   config.py                       layout constants and on-disk record formats
   storage.py                      positional I/O + optional byte-read tracker
-  database.py                     VecDB facade (paths, row I/O, delegation)
   build.py                        offline 8-step index build
   search.py                       query pipeline (retrieve_one / retrieve)
   text.py                         row ID → sentence lookup

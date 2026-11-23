@@ -210,7 +210,7 @@ def retrieve_one(
     # (Einstein Summation Convention) is a highly optimized C-level function that performs
     # complex, multi-dimensional tensor multiplications without creating intermediate arrays in RAM.
     lut = np.einsum("md,mkd->mk", q_rot.reshape(M_SUBSPACES, SUB_DIM), codebook)
-    dist_bytes += PQ_CODEBOOK_SIZE * PQ_CODEBOOK_SIZE  # 256 full 64D comparisons
+    dist_bytes += CODEBOOK_BYTES  # 16 subspaces x 256 codewords x 4 float32s (65,536 B)
     log("Step 4/7: built 16x256 PQ lookup table")
 
     # 5. PQ Code Scan
@@ -288,7 +288,7 @@ def retrieve_one(
     # 6. Fetch Shortlist Row IDs
     # Prune tail candidates in the shortlist whose approximate PQ score falls
     # far below the 10th-best PQ candidate (keeping at least top_k * 6 rows).
-    # Note: we use a generous margin (0.14..0.20) so no true top-10 neighbour
+    # good margin (0.14..0.20) so no true top-10 neighbour
     # with PQ quantization noise is ever dropped before exact re-ranking.
     min_shortlist = min(len(best_scores), max(top_k * 6, 64))
     if len(best_scores) > min_shortlist:

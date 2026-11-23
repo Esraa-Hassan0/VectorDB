@@ -8,12 +8,13 @@ import time
 
 import numpy as np
 
+from vec_db import VecDB
+
 from .config import (
     C_COST,
     DIMENSION,
     FLOAT32_VECTOR_BYTES,
 )
-from .database import VecDB
 from .storage import start_tracking, stop_tracking
 from .text import fetch_sentences_by_ids
 
@@ -23,7 +24,7 @@ DEFAULT_DB_PATH = "OpenSubtitles_en_20M_emb_64.dat"
 # neither sorted nor deduplicated, so IDs from the index would print unrelated
 # sentences.
 DEFAULT_TEXT_PATH = "OpenSubtitles_en_20M_sorted.txt"
-DEFAULT_QUERY = "I am so in love with you."
+DEFAULT_QUERY = "Are you fluent in French?"
 DEFAULT_N_PROBE = 128
 
 

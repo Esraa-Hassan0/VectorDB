@@ -1,5 +1,3 @@
-"""Offline index construction (Experiment 2 pipeline)."""
-
 from __future__ import annotations
 
 import gc
@@ -100,18 +98,16 @@ def train_opq(
 
 def build_index(db) -> None:
     """
-    Builds the whole index from scratch in 8 steps:
-
-      1. Sample rows from the DB file.
-      2. PCA rotation: rebalance variance across the 16 subspaces.
-      3. Level-1 k-means -> K1 "super" centroids.
-      4. Level-2 k-means -> K2 "child" centroids per super cluster,
-         then quantize both levels to int8 (space saving).
-      5. Assign every row to its best child (searching the top 3 supers).
-      6. Train a residual PQ codebook on (vector - assigned centroid).
-      7. Encode every row's residual into 16 PQ code bytes.
-      8. Counting-sort codes+IDs by child cluster onto disk so a query
-         can scan a cluster's block sequentially.
+    1. Sample rows from the DB file.
+    2. PCA rotation: rebalance variance across the 16 subspaces.
+    3. Level-1 k-means -> K1 "super" centroids.
+    4. Level-2 k-means -> K2 "child" centroids per super cluster,
+       then quantize both levels to int8 (space saving).
+    5. Assign every row to its best child (searching the top 3 supers).
+    6. Train a residual PQ codebook on (vector - assigned centroid).
+    7. Encode every row's residual into 16 PQ code bytes.
+    8. Counting-sort codes+IDs by child cluster onto disk so a query
+       can scan a cluster's block sequentially.
     """
     log = step_logger("build")
 
