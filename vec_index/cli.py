@@ -79,13 +79,6 @@ def main(argv: list[str] | None = None) -> int:
 
     cost = bytes_read + C_COST * dist_bytes / FLOAT32_VECTOR_BYTES
 
-    sentences_map = fetch_sentences_by_ids(text_path, top_ids)
-
-    print("\n--- Top 10 Sentences ---")
-    for rank, row_id in enumerate(top_ids, 1):
-        text = sentences_map.get(row_id, "[Text not found]")
-        print(f"{rank}. [ID: {row_id}] {text}")
-
     print(f"\nLatency        : {retrieval_time:.4f} seconds")
     print(f"Reported bytes : {bytes_read:,}")
     print(f"Actual OS bytes: {actual_os_bytes:,}")
