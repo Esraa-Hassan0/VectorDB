@@ -8,3 +8,7 @@ __pycache__/**
 */__pycache__
 gt_cache_test_*
 OpenSubtitles_en_20M_sorted.txt
+OpenSubtitles_en_20M_emb_64.dat
+test_*.dat
+generated_index/
+
