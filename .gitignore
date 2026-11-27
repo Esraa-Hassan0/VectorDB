@@ -2,9 +2,9 @@
 
 # Downloaded and generated dataset files
 *.gz
-*.dat*
-OpenSubtitles_en_*
 test_*_*.txt
 __pycache__/**
 *.pdf
 */__pycache__
+gt_cache_test_*
+OpenSubtitles_en_20M_sorted.txt
