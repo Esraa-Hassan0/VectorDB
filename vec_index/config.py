@@ -1,4 +1,4 @@
-"""Layout constants and on-disk record formats for the index.
+"""Layout constants and on-disk record formats for the 2-level IVF-PQ index.
 
 Everything here is a fixed property of the file format, so it is shared by
 the build and retrieval code instead of being duplicated in each.
@@ -56,12 +56,11 @@ SCALE_BYTES = FLOAT32_BYTES  # 4 B per float32 scale
 CODEBOOK_BYTES = M_SUBSPACES * PQ_CODEBOOK_SIZE * SUB_DIM  # 1,024 B per stage (int8)
 BUNDLE_BYTES = ROT_MATRIX_BYTES + 4 * SCALE_BYTES + 2 * CODEBOOK_BYTES
 
-# OPQ training limits: the rotation is learned on a capped sample with a few
-# alternations so the build stays in the minutes range on the 20M-row DB.
+# OPQ training limits
 OPQ_ITERS = 5
 OPQ_KMEANS_ITERS = 10
 OPQ_SAMPLE_ROWS = 200_000
 
 # Rows processed per pass while assigning, encoding and writing the index;
-# bounds peak build memory independently of the database size.
+# bounds peak build memory comfortably under 8 GB RAM.
 BUILD_BATCH_SIZE = 100_000
