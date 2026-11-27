@@ -4,7 +4,6 @@ import gc
 import os
 
 import numpy as np
-from scipy.cluster.vq import kmeans2
 
 from .config import (
     BUILD_BATCH_SIZE,
@@ -19,6 +18,53 @@ from .config import (
     SUB_DIM,
 )
 from .progress import step_logger
+
+
+def kmeans2(
+    data: np.ndarray,
+    k: int,
+    iter: int = 10,
+    minit: str = "points",
+    seed: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy Lloyd's k-means (drop-in replacement for scipy.cluster.vq.kmeans2).
+
+    Uses chunked matrix multiplication (||x - c||^2 = ||x||^2 + ||c||^2 - 2 x @ c.T)
+    to keep peak RAM bounded even on millions of rows.
+    """
+    X = np.ascontiguousarray(data, dtype=np.float32)
+    n, d = X.shape
+    rng = np.random.default_rng(seed)
+
+    replace = n < k
+    init_idx = rng.choice(n, size=k, replace=replace)
+    centroids = X[init_idx].copy()
+
+    labels = np.empty(n, dtype=np.int32)
+    chunk_size = 50_000
+
+    for _ in range(iter):
+        c_norms_sq = np.einsum("ij,ij->i", centroids, centroids)
+        new_sums = np.zeros((k, d), dtype=np.float64)
+        counts = np.zeros(k, dtype=np.int64)
+
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            xb = X[start:end]
+            # ||x||^2 is constant across centroids for a given x, so argmin_c(||c||^2 - 2 x @ c.T)
+            scores = c_norms_sq[None, :] - 2.0 * (xb @ centroids.T)
+            lbl = np.argmin(scores, axis=1).astype(np.int32)
+            labels[start:end] = lbl
+
+            np.add.at(new_sums, lbl, xb)
+            counts += np.bincount(lbl, minlength=k)
+
+        non_empty = counts > 0
+        centroids[non_empty] = (
+            new_sums[non_empty] / counts[non_empty, None]
+        ).astype(np.float32)
+
+    return centroids, labels
 
 
 def train_opq(

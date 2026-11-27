@@ -201,7 +201,6 @@ if __name__ == "__main__":
 
     db_path = "OpenSubtitles_en_20M_emb_64.dat"
     test_path = "test_1234_500_emb_64.dat"
-    gt_cache_path = f"gt_cache_{os.path.basename(test_path)}.npy"
     n_probes = (32, 48, 64, 112, 256, 1024, 4000)
 
     if not os.path.exists(db_path):
@@ -219,13 +218,25 @@ if __name__ == "__main__":
         copy=True,
     )
 
-    if os.path.exists(gt_cache_path):
-        truth = np.load(gt_cache_path).tolist()
-    else:
-        raise SystemExit(
-            f"Error: Ground-truth cache '{gt_cache_path}' not found. "
-            "Run eval_test_set.py once to generate it."
-        )
+    import multiprocessing as mp
+    from eval_test_set import _normalize_l2, batch_exact_chunked_search
+
+    def _compute_truth(conn, path, queries):
+        conn.send(batch_exact_chunked_search(path, queries, top_k=10).tolist())
+        conn.close()
+
+    print(f"Computing exact ground truth for {test_size} queries...")
+    t_gt = time.time()
+    parent_conn, child_conn = mp.Pipe(duplex=False)
+    proc = mp.Process(
+        target=_compute_truth, args=(child_conn, db_path, _normalize_l2(Q.copy()))
+    )
+    proc.start()
+    child_conn.close()
+    truth = parent_conn.recv()
+    parent_conn.close()
+    proc.join()
+    print(f"Computed exact ground truth in {time.time() - t_gt:.2f}s.\n")
 
     print(f"Benchmarking {test_size} queries from '{test_path}' against '{db_path}'\n")
     print(

@@ -11,7 +11,7 @@ The repository contains three things:
 2. **Vector database** — an offline index builder and a zero-cache retrieval
    pipeline (`vec_db.py`, `vec_index/`).
 3. **Evaluation tools** — self-auditing CLI, single-query recall check, and
-   batch evaluation against exact Faiss ground truth (`eval_faiss.py`,
+   batch evaluation against exact ground truth (`eval_faiss.py`,
    `eval_test_set.py`).
 
 Design documents live in [`docs/`](docs) (`design.tex`, `design_h.tex`,
@@ -74,11 +74,11 @@ the OS.
 python -m venv .venv
 source .venv/bin/activate
 
-pip install -r requirements.txt      # sentence-transformers (pulls torch, numpy)
-pip install scipy faiss-cpu requests # scipy: k-means · faiss: ground truth · requests: download
+pip install -r requirements.txt  # sentence-transformers (pulls torch, numpy)
+pip install requests             # requests: dataset download only
 ```
 
-`faiss-cpu` is only needed by the evaluation scripts. The generator auto-selects
+The generator auto-selects
 CUDA when available (`--device cpu|cuda` overrides it).
 
 ---
@@ -178,7 +178,7 @@ actually requested from the OS (`AUDIT PASS` / `AUDIT FAIL`).
 ## Evaluation
 
 ```bash
-# Single query: recall@10 vs. exact chunked Faiss scan
+# Single query: recall@10 vs. exact chunked NumPy scan
 python eval_faiss.py "Are you fluent in French?" 128 \
     OpenSubtitles_en_20M_emb_64.dat OpenSubtitles_en_20M_sorted.txt
 
@@ -190,11 +190,11 @@ python eval_test_set.py OpenSubtitles_en_20M_emb_64.dat \
 | Script | Purpose |
 | --- | --- |
 | `python vec_db.py` | Byte-accounting self-audit |
-| `eval_faiss.py` | One query: exact Faiss ground truth vs. VecDB, recall@10 and score |
+| `eval_faiss.py` | One query: exact NumPy ground truth vs. VecDB, recall@10 and score |
 | `eval_test_set.py` | Full test set: avg recall@10, cost, score, timing, peak RAM |
 
 `eval_test_set.py` computes exact ground truth by streaming the database
-through `faiss.IndexFlatIP` in 250k-row chunks, caches it in
+in 250k-row chunks using NumPy, caches it in
 `gt_cache_<test file>.npy`, and runs that pass in a separate process so the
 memory measurement reflects only retrieval.
 
@@ -212,7 +212,7 @@ vec_index/
   search.py                       query pipeline (retrieve_one / retrieve)
   text.py                         row ID → sentence lookup
   cli.py                          self-audit demo
-eval_faiss.py                     single-query evaluation vs. exact Faiss
+eval_faiss.py                     single-query evaluation vs. exact search
 eval_test_set.py                  batch evaluation on a held-out test set
 docs/                             design documents (LaTeX + PDF)
 generated_index/                  index sidecars produced by the builder
