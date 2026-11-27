@@ -52,7 +52,9 @@ from vec_index import (
     tracked_bytes,
 )
 from vec_index.config import (
+    CHILD_META_SUFFIX,
     CHILD_SUFFIX,
+    CODES_FINE_SUFFIX,
     CODES_SUFFIX,
     IDS_SUFFIX,
     ROT_CODEBOOK_SUFFIX,
@@ -85,7 +87,9 @@ class VecDB:
             ROT_CODEBOOK_SUFFIX,
             SUPER_SUFFIX,
             CHILD_SUFFIX,
+            CHILD_META_SUFFIX,
             CODES_SUFFIX,
+            CODES_FINE_SUFFIX,
             IDS_SUFFIX,
         )
         return all(os.path.exists(base + suffix) for suffix in suffixes)
@@ -99,15 +103,19 @@ class VecDB:
         self.db_path = database_file_path
         base = self._index_base(database_file_path, index_file_path)
         # Sidecar files produced by the build pipeline:
-        #   .rot_codebook.f32 -> rotation matrix (64x64) + int8 scale + PQ codebook
-        #   .super.i8         -> level-1 (super) centroids, quantized to int8
-        #   .child.i8         -> level-2 (child) centroids + list offsets/lengths
-        #   .codes.u8         -> 16-byte PQ code per row, sorted by child cluster
+        #   .rot_codebook.f32 -> float16 rotation + 4 scales + coarse/fine int8 PQ16x4 codebooks
+        #   .super.i8         -> level-1 (super) centroids, quantized to int8 (64 B each)
+        #   .child.i4         -> level-2 (child) residual centroids, packed int4 (32 B each)
+        #   .child_meta.u32   -> list offsets & lengths per child (8 B each)
+        #   .codes.u8         -> 8-byte coarse PQ16x4 code per row, sorted by child cluster
+        #   .codes_fine.u8    -> 8-byte fine additive PQ16x4 code per row, aligned with codes.u8
         #   .ids.u32          -> original row IDs, stored alongside the codes
         self.rot_cb_path = base + ROT_CODEBOOK_SUFFIX
         self.super_path = base + SUPER_SUFFIX
         self.child_path = base + CHILD_SUFFIX
+        self.child_meta_path = base + CHILD_META_SUFFIX
         self.codes_path = base + CODES_SUFFIX
+        self.codes_fine_path = base + CODES_FINE_SUFFIX
         self.ids_path = base + IDS_SUFFIX
 
         if new_db:
@@ -201,7 +209,7 @@ if __name__ == "__main__":
 
     db_path = "OpenSubtitles_en_20M_emb_64.dat"
     test_path = "test_1234_500_emb_64.dat"
-    n_probes = (32, 48, 64, 112, 256, 1024, 4000)
+    n_probes = (26, 52, 100, 185, 440, 940, 2300)
 
     if not os.path.exists(db_path):
         raise SystemExit(f"Error: Could not find database '{db_path}'")
