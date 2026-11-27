@@ -209,7 +209,7 @@ if __name__ == "__main__":
 
     db_path = "OpenSubtitles_en_20M_emb_64.dat"
     test_path = "test_1234_500_emb_64.dat"
-    n_probes = (26, 41, 70, 160, 400, 1300, 2000)
+    n_probes = (26, 41, 75, 160, 400, 1300, 2500)
 
     if not os.path.exists(db_path):
         raise SystemExit(f"Error: Could not find database '{db_path}'")
