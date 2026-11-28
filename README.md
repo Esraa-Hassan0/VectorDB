@@ -196,7 +196,7 @@ python vec_db.py test_5_500_emb_64.dat
 
 `python vec_db.py` builds the index if needed, computes exact ground truth in a
 separate process, then sweeps the submission ladder
-`[30, 50, 77, 200, 650, 1400, 3500]`. It prints average recall@10, cost per
+`[33, 50, 77, 200, 650, 1400, 3500]`. It prints average recall@10, cost per
 query, the score `v`, latency, and peak memory for each probe value.
 
 For a byte-accounting audit of one text query, call the self-audit demo in
