@@ -1,8 +1,10 @@
 # ADB Project — Disk-Based Two-Level IVF-PQ Index
 
 Approximate nearest-neighbour search over **20,000,000 sentence embeddings**
-(64-dimensional `float32`) using a disk-resident **two-level IVF-PQ** index
-with exact `float32` re-ranking.
+(64-dimensional `float32`) using a disk-resident **two-level IVF-PQ** index.
+The vectors are compressed with **additive two-stage 4-bit product
+quantization** (8 B coarse + 8 B fine per row), and the final shortlist is
+re-ranked exactly against the raw `float32` vectors.
 
 The repository contains three things:
 
@@ -10,12 +12,13 @@ The repository contains three things:
    20M-row training set plus held-out test sets (`adb_project_generate_dataset.py`).
 2. **Vector database** — an offline index builder and a zero-cache retrieval
    pipeline (`vec_db.py`, `vec_index/`).
-3. **Evaluation tools** — self-auditing CLI, single-query recall check, and
-   batch evaluation against exact ground truth (`eval_faiss.py`,
+3. **Evaluation tools** — a byte-accounting self-audit, single-query recall
+   check, and batch evaluation against exact ground truth (`eval_exact.py`,
    `eval_test_set.py`).
 
-Design documents live in [`docs/`](docs) (`design.tex`, `design_h.tex`,
-compiled PDFs).
+The design document lives at [`docs/design.tex`](docs/design.tex). It explains
+the build, the retrieval pipeline, the cost accounting, and the experiments
+that led to the current layout.
 
 ---
 
@@ -28,25 +31,37 @@ every byte it reads:
 normalize query
       │
       ▼
-PCA/OPQ rotate ──► score super centroids (int8) ──► score child centroids (int8)
-                                                          │
-                                                          ▼
-                              scan 16-byte residual PQ codes of top lists
-                                                          │
-                                                          ▼
-                              fetch shortlist row IDs (ids.u32)
-                                                          │
-                                                          ▼
-                     read raw 256-byte vectors ──► exact cosine re-rank ──► top-k
+rotate (float16 PCA/OPQ) ──► score super centroids (int8)
+                                      │
+                                      ▼
+                     score child residuals (packed int4) ──► probe P lists
+                                      │
+                                      ▼
+                Stage A: scan 8-byte coarse 4-bit PQ codes
+                                      │
+                                      ▼
+                Stage B: read 8-byte fine codes for survivors only
+                                      │
+                                      ▼
+                fetch row IDs (ids.u32) ──► raw 256-byte rows
+                                      │
+                                      ▼
+                       exact cosine re-rank ──► top-k
 ```
 
-- **Two-level clustering** keeps centroid scans cheap: 256 super-clusters ×
-  128 child lists on the full 20M-row database.
+- **Two-level clustering** keeps the coarse scans cheap: 512 super-clusters ×
+  128 children = 65,536 lists, about 305 rows per list on the full database.
 - **Variance-balanced PCA + OPQ** rotation spreads quantization error evenly
-  across the 16 four-dimensional PQ subspaces.
-- **Residual product quantization** stores 16 bytes per row instead of 256.
-- **Separate row IDs** mean scanning a candidate reads 16 bytes, not 20.
-- **Exact re-ranking** of a shortlist restores exact cosine ordering.
+  across the 16 four-dimensional PQ subspaces. It is refined once on the
+  cluster residuals and stored as `float16`.
+- **Additive two-stage PQ** replaces each 256-byte row with two 8-byte codes:
+  a cheap coarse code that every candidate pays for, and a fine code that only
+  the Stage A survivors read.
+- **Packed `int4` child centroids** store each child as a 32-byte residual
+  against its parent super instead of a full 64-byte `int8` centroid.
+- **Separate code and ID streams** mean scanning a Stage A candidate reads
+  8 bytes, not 12 or 16.
+- **Exact re-ranking** of a capped shortlist restores exact cosine ordering.
 
 ### Cost model
 
@@ -58,9 +73,8 @@ cost  = bytes_read + 100 × (dist_bytes / 256)
 score = 10 × log10(cost)
 ```
 
-All index reads go through `vec_index/storage.py`, which allows the CLI to
-verify that the reported `bytes_read` exactly matches the bytes requested from
-the OS.
+All index reads go through `vec_index/storage.py`, so the reported
+`bytes_read` can be checked against the bytes actually requested from the OS.
 
 ---
 
@@ -78,8 +92,8 @@ pip install -r requirements.txt  # sentence-transformers (pulls torch, numpy)
 pip install requests             # requests: dataset download only
 ```
 
-The generator auto-selects
-CUDA when available (`--device cpu|cuda` overrides it).
+The generator auto-selects CUDA when available (`--device cpu|cuda` overrides
+it).
 
 ---
 
@@ -87,14 +101,14 @@ CUDA when available (`--device cpu|cuda` overrides it).
 
 ### 1. Generate the dataset
 
-The first run downloads `en.txt.gz` (~2.9 GB) and caches it. The training set is
-fully deterministic; generated files are git-ignored.
+The first run downloads `en.txt.gz` (~2.9 GB) and caches it. The training set
+is fully deterministic; generated files are git-ignored.
 
 ```bash
 # 20M training sentences + float32 memmap embeddings
 python adb_project_generate_dataset.py --generate-train
 
-# Held-out test set drawn from 10M sentences past the training pool
+# Held-out test set drawn from sentences past the training pool
 python adb_project_generate_dataset.py --generate-test \
     --test-seed 1234 --test-start 30000000 --test-size 500
 ```
@@ -113,9 +127,8 @@ Generation rules:
 - The training pool is oversampled by 3M candidates so rejected rows can be
   backfilled; the sentence file is trimmed to exactly 20,000,000 rows.
 - Test sampling starts at unique-sentence index `--test-start` (default
-  30,000,000 — 10M past the training rows), takes each candidate with 10%
-  probability under `--test-seed`, and additionally excludes training
-  sentences and training embeddings.
+  30,000,000), takes each candidate with 10% probability under `--test-seed`,
+  and excludes training sentences and training embeddings.
 - Embedding: [`minishlab/potion-base-2M`](https://huggingface.co/minishlab/potion-base-2M).
   Rows are embedded in batches and written straight to disk, so RAM stays
   bounded regardless of dataset size.
@@ -129,19 +142,25 @@ db = VecDB(database_file_path="OpenSubtitles_en_20M_emb_64.dat", new_db=True)
 ```
 
 The builder samples rows, learns the rotation, clusters both levels, trains the
-residual PQ codebook, and writes the sidecar files into `generated_index/`.
-Expect roughly 2 GB of build RAM and several minutes on the full dataset.
-Re-running with `new_db=False` loads the existing index instantly.
+two codebooks, and writes seven sidecar files into `generated_index/`. The
+200 MB limit applies only to retrieval; the build streams 100k-row batches and
+stays in the low single-digit GB range. Re-running with `new_db=False` loads
+the existing index instantly.
 
 | Sidecar file | Dtype | Contents |
 | --- | --- | --- |
-| `*.rot_codebook.f32` | `float32` | 64×64 rotation, global int8 scale, 16×256×4 PQ codebook |
-| `*.super.i8` | `int8` | `(256, 64)` super centroids |
-| `*.child.i8` | structured | child centroid + list offset + list length per child |
-| `*.codes.u8` | `uint8` | `(20_000_000, 16)` residual PQ codes, grouped by list |
-| `*.ids.u32` | `uint32` | original row IDs parallel to `codes.u8` |
+| `*.rot_codebook.f32` | mixed | `64×64` `float16` rotation (8,192 B), four `float32` scales (16 B), two `int8` `16×16×4` PQ codebooks (1,024 B each) |
+| `*.super.i8` | `int8` | `(512, 64)` super centroids, re-aligned to the mean of their children |
+| `*.child.i4` | `uint8` | `(65_536, 32)` child centroids as packed 4-bit residuals against their parent |
+| `*.child_meta.u32` | `uint32` | `(65_536, 2)` list offset + list length per child |
+| `*.codes.u8` | `uint8` | `(20_000_000, 8)` Stage A 4-bit PQ codes, grouped by list |
+| `*.codes_fine.u8` | `uint8` | `(20_000_000, 8)` Stage B codes, aligned row-for-row with `codes.u8` |
+| `*.ids.u32` | `uint32` | `(20_000_000,)` original row IDs, same order as the code files |
 
-The complete index is about **403 MB** (~8% of the raw database).
+The complete index is about **403 MB** (402.7 MB measured, ~8% of the raw
+database). The two code streams are 320 MB of that; the IDs add 80 MB, and
+everything touched on every query — rotation, centroids, and child metadata —
+is under 2.7 MB.
 
 ### 3. Query
 
@@ -159,19 +178,44 @@ print(ids, bytes_read, dist_bytes)
 texts = fetch_sentences_by_ids("OpenSubtitles_en_20M_sorted.txt", ids)
 ```
 
-`skip` is the tunable `n_probe`: the number of child lists scanned. Larger
-values improve recall at the cost of more I/O and distance computations.
+`skip` is the tunable `n_probe`: the number of child lists scanned. It is the
+only knob; the beam width `c`, the Stage A survivor cap `R_coarse`, the fine
+shortlist `R_fine`, the gap margins, and the candidate budget are all derived
+from it. Larger values improve recall at the cost of more I/O and distance
+computations.
 
-### 4. Self-audit CLI
+### 4. Benchmark and self-audit
 
 ```bash
+# Seven-point probe sweep against exact ground truth
 python vec_db.py
-# or: python vec_db.py <db.dat> "<query text>" <text file> <n_probe>
+
+# Same sweep on a different held-out test file
+python vec_db.py test_5_500_emb_64.dat
 ```
 
-Embeds the query with the project model, runs retrieval, prints the top 10
-sentences, the latency, and compares reported `bytes_read` against the bytes
-actually requested from the OS (`AUDIT PASS` / `AUDIT FAIL`).
+`python vec_db.py` builds the index if needed, computes exact ground truth in a
+separate process, then sweeps the submission ladder
+`[30, 50, 77, 200, 650, 1400, 3500]`. It prints average recall@10, cost per
+query, the score `v`, latency, and peak memory for each probe value.
+
+For a byte-accounting audit of one text query, call the self-audit demo in
+`vec_index/cli.py` directly (it is not wired to a `__main__` block):
+
+```python
+from vec_index.cli import main
+
+main([
+    "OpenSubtitles_en_20M_emb_64.dat",
+    "Are you fluent in French?",
+    "",
+    "128",  # n_probe
+])
+```
+
+It embeds the query with the project model, runs retrieval, and compares the
+reported `bytes_read` against the bytes actually requested from the OS
+(`AUDIT PASS` / `AUDIT FAIL`).
 
 ---
 
@@ -179,8 +223,8 @@ actually requested from the OS (`AUDIT PASS` / `AUDIT FAIL`).
 
 ```bash
 # Single query: recall@10 vs. exact chunked NumPy scan
-python eval_faiss.py "Are you fluent in French?" 128 \
-    OpenSubtitles_en_20M_emb_64.dat OpenSubtitles_en_20M_sorted.txt
+python eval_exact.py "Are you fluent in French?" 128 \
+    OpenSubtitles_en_20M_emb_64.dat
 
 # Batch: average recall, cost, score, latency, peak RAM, index size
 python eval_test_set.py OpenSubtitles_en_20M_emb_64.dat \
@@ -189,14 +233,15 @@ python eval_test_set.py OpenSubtitles_en_20M_emb_64.dat \
 
 | Script | Purpose |
 | --- | --- |
-| `python vec_db.py` | Byte-accounting self-audit |
-| `eval_faiss.py` | One query: exact NumPy ground truth vs. VecDB, recall@10 and score |
+| `python vec_db.py [test.dat]` | Seven-point probe sweep against exact ground truth |
+| `vec_index/cli.py` (`main`) | One text query: byte-accounting self-audit |
+| `eval_exact.py` | One text query: exact NumPy ground truth vs. VecDB, recall@10 and score |
 | `eval_test_set.py` | Full test set: avg recall@10, cost, score, timing, peak RAM |
 
-`eval_test_set.py` computes exact ground truth by streaming the database
-in 250k-row chunks using NumPy, caches it in
-`gt_cache_<test file>.npy`, and runs that pass in a separate process so the
-memory measurement reflects only retrieval.
+`eval_exact.py` takes `[query_text] [n_probe] [db_path]`. `eval_test_set.py`
+computes exact ground truth by streaming the database in 250k-row chunks using
+NumPy, caches it in `gt_cache_<test file>.npy`, and runs that pass in a separate
+process so the memory measurement reflects only retrieval.
 
 ---
 
@@ -204,55 +249,73 @@ memory measurement reflects only retrieval.
 
 ```text
 adb_project_generate_dataset.py   dataset + held-out test generation
-vec_db.py                         public VecDB entry point (defines the VecDB facade, self-audit CLI)
+vec_db.py                         public VecDB facade + probe-sweep benchmark
 vec_index/
   config.py                       layout constants and on-disk record formats
   storage.py                      positional I/O + optional byte-read tracker
   build.py                        offline 8-step index build
   search.py                       query pipeline (retrieve_one / retrieve)
   text.py                         row ID → sentence lookup
-  cli.py                          self-audit demo
-eval_faiss.py                     single-query evaluation vs. exact search
+  cli.py                          one-query byte-accounting self-audit
+eval_exact.py                     single-query evaluation vs. exact search
 eval_test_set.py                  batch evaluation on a held-out test set
-docs/                             design documents (LaTeX + PDF)
-generated_index/                  index sidecars produced by the builder
+docs/                             design.tex (LaTeX source)
+generated_index/                  seven index sidecars produced by the builder
 ```
 
 ### Index build (8 steps)
 
-1. Sample rows uniformly across the file.
-2. Learn a variance-balanced PCA rotation, refined with OPQ.
-3. Level-1 k-means → 256 super centroids.
-4. Level-2 k-means → 128 child centroids per super; quantize both to int8.
-5. Assign every row to its best child among the 3 nearest supers.
-6. Train the residual PQ codebook on a 1M-row residual sample.
-7. Encode every row's residual into 16 PQ bytes.
-8. Counting-sort codes and IDs by child list onto disk for sequential scans.
+1. Sample 3M rows uniformly across the file and L2-normalize them.
+2. Learn a variance-balanced PCA rotation and refine it with OPQ on a 200k-row
+   subsample.
+3. Level-1 spherical k-means → 512 super centroids; level-2 spherical k-means
+   → 128 children per super (65,536 lists). Re-align each super to the mean of
+   its children.
+4. Quantize both levels to `int8` with a provisional global scale.
+5. Assign every row to its best child among the **6** nearest supers (768
+   candidate children per row), and collect a uniform 500k-row residual sample.
+6. Run residual-OPQ, re-quantize supers to `int8`, pack children as `int4`
+   residuals, train Stage A and then Stage B on its exact residual, and round
+   the rotation to `float16`.
+7. Encode every row twice into 8 + 8 bytes of 4-bit PQ codes.
+8. Counting-sort the coarse codes, fine codes, and row IDs by child list onto
+   disk for sequential scans.
 
 ### Retrieval (7 steps)
 
-1. Normalize the query, read the rotation/codebook bundle, rotate.
-2. Score super centroids, keep the top `c`.
-3. Score the child centroids of those supers, probe the top `n_probe` lists.
-4. Build the shared 16×256 PQ lookup table.
-5. Scan PQ codes in bounded chunks and keep the best `R` candidates.
-6. Fetch their row IDs from `ids.u32`.
-7. Read the raw vectors, compute exact cosine similarity, return top-k.
+1. Normalize the query, read the 10,256-byte rotation/scales/codebook bundle,
+   and rotate.
+2. Score all 512 super centroids, keep the top `c`, and apply gap pruning for
+   small `n_probe`.
+3. Reconstruct and score the children of the surviving supers, keep the top
+   `n_probe` lists, read their metadata, and enforce the soft candidate budget.
+4. Build the two shared `16×16` lookup tables (one per PQ stage).
+5. Stage A: scan `codes.u8` in chunks of at most 200k rows and keep
+   `R_coarse` survivors.
+6. Stage B: read the fine codes of the survivors, rescore, and keep at most
+   `R_fine ≤ 2,048` rows.
+7. Fetch the shortlist IDs, read the raw vectors, compute exact cosine
+   similarity, and return the top-k with ties broken by lowest row ID.
 
-`c` and `R` scale with `n_probe`, so a single integer controls the
-recall/cost trade-off.
+`c`, `R_coarse`, and `R_fine` scale with `n_probe`, so a single integer controls
+the recall/cost trade-off.
 
 ---
 
 ## Notes and limitations
 
-- **No caching.** `VecDB` keeps only file paths and the query returns its own
+- **No caching.** `VecDB` keeps only file paths and each query returns its own
   cost counters; all layout information is re-derived per query from file sizes.
-- **Memory.** Retrieval working memory is tens of MB (well below the 200 MB
-  budget); generation and indexing stream data to disk and use ~2 GB at peak.
+- **Memory.** Measured retrieval peak RSS is roughly 30–40 MB across the probe
+  ladder, well below the 200 MB budget. Generation and indexing stream data to
+  disk and use a few GB at peak.
 - **Dataset files are not committed.** `*.dat*`, `*.gz`, `OpenSubtitles_en_*`,
   and `test_*_*.txt` are git-ignored — regenerate them with the script.
-- **Known rough edges.** `eval_faiss.py` defaults its text path to
-  `train_sentences.txt`; pass `OpenSubtitles_en_20M_sorted.txt` explicitly.
-  `build_test_set(..., exclude_existing_test_files=...)` can exclude prior test
-  sets but is not yet exposed as a CLI flag.
+- **Recall numbers need the raw database.** `eval_exact.py`,
+  `eval_test_set.py`, and `python vec_db.py` all need the 5.12 GB
+  `OpenSubtitles_en_20M_emb_64.dat` to compute exact ground truth. The index
+  sidecars alone are enough to run retrieval, but not to measure recall.
+- **Known rough edges.** The usage comment at the top of `eval_exact.py` still
+  mentions a fourth `text_path` argument that the script ignores. The
+  `build_test_set(..., exclude_existing_test_files=...)` option can exclude
+  prior test sets but is not yet exposed as a CLI flag.
