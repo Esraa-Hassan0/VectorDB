@@ -1,9 +1,10 @@
+import glob
+import multiprocessing as mp
 import os
+import resource
 import sys
 import time
-import glob
-import resource
-import multiprocessing as mp
+
 import numpy as np
 
 from vec_db import VecDB
@@ -107,7 +108,9 @@ if __name__ == "__main__":
         test_path, dtype=np.float32, mode="r", shape=(test_size, DIMENSION)
     )
 
-    norm_queries = _normalize_l2(np.array(raw_test_queries, dtype=np.float32, copy=True))
+    norm_queries = _normalize_l2(
+        np.array(raw_test_queries, dtype=np.float32, copy=True)
+    )
 
     # Isolated Exact Ground Truth Run with Caching
     gt_cache_file = f"gt_cache_{os.path.basename(test_path)}.npy"

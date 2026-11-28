@@ -28,8 +28,10 @@ Run `python vec_db.py` to self-audit that `bytes_read` matches real OS reads.
 
 from __future__ import annotations
 
+import argparse
 import os
-from typing import List
+import resource
+import time
 
 import numpy as np
 
@@ -102,14 +104,14 @@ class VecDB:
     ) -> None:
         self.db_path = database_file_path
         base = self._index_base(database_file_path, index_file_path)
-        # Sidecar files produced by the build pipeline:
+        # Sidecar files produced by the 2-level IVF-PQ build pipeline:
         #   .rot_codebook.f32 -> float16 rotation + 4 scales + coarse/fine int8 PQ16x4 codebooks
-        #   .super.i8         -> level-1 (super) centroids, quantized to int8 (64 B each)
+        #   .super.i8         -> level-1 (super) centroids, int8 (64 B each)
         #   .child.i4         -> level-2 (child) residual centroids, packed int4 (32 B each)
         #   .child_meta.u32   -> list offsets & lengths per child (8 B each)
-        #   .codes.u8         -> 8-byte coarse PQ16x4 code per row, sorted by child cluster
+        #   .codes.u8         -> 8-byte coarse PQ16x4 code per row, cluster-sorted
         #   .codes_fine.u8    -> 8-byte fine additive PQ16x4 code per row, aligned with codes.u8
-        #   .ids.u32          -> original row IDs, stored alongside the codes
+        #   .ids.u32          -> original row IDs, aligned with codes.u8
         self.rot_cb_path = base + ROT_CODEBOOK_SUFFIX
         self.super_path = base + SUPER_SUFFIX
         self.child_path = base + CHILD_SUFFIX
@@ -197,19 +199,25 @@ def total_cost(bytes_read: int, dist_bytes: int) -> float:
     return bytes_read + C * dist_bytes / FLOAT32_VECTOR_BYTES
 
 
-def recall_at_k(results: List[List[int]], truth: List[List[int]]) -> float:
+def recall_at_k(results: list[list[int]], truth: list[list[int]]) -> float:
     """Mean fraction of the true top-k found, averaged over queries."""
     hits = [len(set(r) & set(t)) / len(t) for r, t in zip(results, truth)]
     return float(np.mean(hits))
 
 
 if __name__ == "__main__":
-    import resource
-    import time
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "test_path",
+        nargs="?",
+        default="test_1234_500_emb_64.dat",
+        help="Path to the test queries file",
+    )
+    args = parser.parse_args()
 
     db_path = "OpenSubtitles_en_20M_emb_64.dat"
-    test_path = "test_1234_500_emb_64.dat"
-    n_probes = (26, 52, 100, 185, 440, 940, 2300)
+    test_path = args.test_path
+    n_probes = (26, 41, 75, 160, 400, 1300, 2500)
 
     if not os.path.exists(db_path):
         raise SystemExit(f"Error: Could not find database '{db_path}'")
@@ -227,6 +235,7 @@ if __name__ == "__main__":
     )
 
     import multiprocessing as mp
+
     from eval_test_set import _normalize_l2, batch_exact_chunked_search
 
     def _compute_truth(conn, path, queries):
@@ -253,6 +262,7 @@ if __name__ == "__main__":
     )
     print("-" * 92)
 
+    runs = []
     for p in n_probes:
         t0 = time.time()
         res, b, d = db.retrieve(Q, p, 10)
@@ -262,7 +272,27 @@ if __name__ == "__main__":
         rec = recall_at_k(res, truth)
         avg_lat = elapsed_ms / test_size
         peak_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        runs.append((p, rec, avg_cost, v))
         print(
             f"{p:>8d} | {rec:>13.4f} | {avg_cost:>16,.2f} | "
             f"{v:>15.4f} | {avg_lat:>9.2f} ms | {peak_kb:>9,d} KB"
         )
+
+    targets = (0.75, 0.80, 0.85, 0.90, 0.95, 0.98, 0.99)
+    num_records = os.path.getsize(db_path) // ROW_BYTES
+    brute_cost = num_records * (ROW_BYTES + C)
+    target_vs = []
+    missed = []
+    for t in targets:
+        qualifying = [cost for _, rec, cost, _ in runs if rec >= t]
+        if qualifying:
+            best_cost = min(qualifying)
+        else:
+            best_cost = brute_cost
+            missed.append(t)
+        target_vs.append(10.0 * np.log10(max(best_cost, 1e-12)))
+
+    mean_v = float(np.mean([v for _, _, _, v in runs]))
+    official_score = float(np.mean(target_vs))
+    print("-" * 92)
+    print(f"Avg v across {len(runs)} runs : {mean_v:.4f}")
