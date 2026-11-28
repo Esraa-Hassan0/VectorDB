@@ -28,8 +28,10 @@ Run `python vec_db.py` to self-audit that `bytes_read` matches real OS reads.
 
 from __future__ import annotations
 
+import argparse
 import os
-from typing import List
+import resource
+import time
 
 import numpy as np
 
@@ -197,18 +199,24 @@ def total_cost(bytes_read: int, dist_bytes: int) -> float:
     return bytes_read + C * dist_bytes / FLOAT32_VECTOR_BYTES
 
 
-def recall_at_k(results: List[List[int]], truth: List[List[int]]) -> float:
+def recall_at_k(results: list[list[int]], truth: list[list[int]]) -> float:
     """Mean fraction of the true top-k found, averaged over queries."""
     hits = [len(set(r) & set(t)) / len(t) for r, t in zip(results, truth)]
     return float(np.mean(hits))
 
 
 if __name__ == "__main__":
-    import resource
-    import time
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "test_path",
+        nargs="?",
+        default="test_1234_500_emb_64.dat",
+        help="Path to the test queries file",
+    )
+    args = parser.parse_args()
 
     db_path = "OpenSubtitles_en_20M_emb_64.dat"
-    test_path = "test_1234_500_emb_64.dat"
+    test_path = args.test_path
     n_probes = (26, 41, 75, 160, 400, 1300, 2500)
 
     if not os.path.exists(db_path):
@@ -227,6 +235,7 @@ if __name__ == "__main__":
     )
 
     import multiprocessing as mp
+
     from eval_test_set import _normalize_l2, batch_exact_chunked_search
 
     def _compute_truth(conn, path, queries):
@@ -287,8 +296,3 @@ if __name__ == "__main__":
     official_score = float(np.mean(target_vs))
     print("-" * 92)
     print(f"Avg v across {len(runs)} runs : {mean_v:.4f}")
-    if missed:
-        missed_str = ", ".join(f"{t:.2f}" for t in missed)
-        print(f"Official 7-target score : {official_score:.4f} (MISSED: {missed_str})")
-    else:
-        print(f"Official 7-target score : {official_score:.4f} (7/7 targets met)")

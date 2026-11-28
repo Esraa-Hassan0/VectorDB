@@ -65,9 +65,9 @@ def kmeans2(
             counts += np.bincount(lbl, minlength=k)
 
         non_empty = counts > 0
-        centroids[non_empty] = (
-            new_sums[non_empty] / counts[non_empty, None]
-        ).astype(np.float32)
+        centroids[non_empty] = (new_sums[non_empty] / counts[non_empty, None]).astype(
+            np.float32
+        )
         if spherical:
             centroids[non_empty] /= (
                 np.linalg.norm(centroids[non_empty], axis=1, keepdims=True) + 1e-12
@@ -332,9 +332,9 @@ def build_index(db) -> None:
     child_res_f32 = child_c - super_deq[:, None, :]
     child_res_max = float(np.percentile(np.abs(child_res_f32), 99.7)) + 1e-12
     child_i4_scale = np.float32(7.0 / child_res_max)
-    child_res_q = np.clip(
-        np.round(child_res_f32 * child_i4_scale), -7, 7
-    ).astype(np.int8)
+    child_res_q = np.clip(np.round(child_res_f32 * child_i4_scale), -7, 7).astype(
+        np.int8
+    )
     pack_4bit_nibbles((child_res_q + 7).reshape(K_total, DIMENSION)).tofile(
         db.child_path
     )
