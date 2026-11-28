@@ -29,10 +29,10 @@ Run `python vec_db.py` to self-audit that `bytes_read` matches real OS reads.
 from __future__ import annotations
 
 import argparse
+import multiprocessing as mp
 import os
 import resource
 import time
-
 import numpy as np
 
 from vec_index import (
@@ -205,6 +205,17 @@ def recall_at_k(results: list[list[int]], truth: list[list[int]]) -> float:
     return float(np.mean(hits))
 
 
+def _compute_truth(conn, path, queries):
+    """Compute exact ground truth in a multiprocessing-safe worker."""
+    from eval_test_set import batch_exact_chunked_search
+
+    try:
+        truth = batch_exact_chunked_search(path, queries, top_k=10).tolist()
+        conn.send(truth)
+    finally:
+        conn.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -234,13 +245,7 @@ if __name__ == "__main__":
         copy=True,
     )
 
-    import multiprocessing as mp
-
-    from eval_test_set import _normalize_l2, batch_exact_chunked_search
-
-    def _compute_truth(conn, path, queries):
-        conn.send(batch_exact_chunked_search(path, queries, top_k=10).tolist())
-        conn.close()
+    from eval_test_set import _normalize_l2
 
     print(f"Computing exact ground truth for {test_size} queries...")
     t_gt = time.time()
