@@ -59,12 +59,16 @@ from vec_index import (
 from vec_index.config import (
     CHILD_META_SUFFIX,
     G_ENTRY1_SUFFIX,
+    G_ENTRY1_V1_SUFFIX,
     G_ENTRY2_SUFFIX,
+    G_ENTRY2_V1_SUFFIX,
     G_IDS_SUFFIX,
+    G_LEGACY_SUFFIXES,
     G_META_SUFFIX,
     G_NBR_SUFFIX,
     G_SEED_SUFFIX,
     G_SUFFIXES,
+    G_VEC4_SUFFIX,
     G_VEC8_SUFFIX,
     CHILD_SUFFIX,
     CODES_FINE_SUFFIX,
@@ -97,6 +101,8 @@ class VecDB:
         """
         base = VecDB._index_base(database_file_path, index_file_path)
         if all(os.path.exists(base + sfx) for sfx in G_SUFFIXES):
+            return True
+        if all(os.path.exists(base + sfx) for sfx in G_LEGACY_SUFFIXES):
             return True
         suffixes = (
             ROT_CODEBOOK_SUFFIX,
@@ -135,11 +141,14 @@ class VecDB:
 
         # Graph index sidecars (preferred when all of them are on disk)
         self.g_meta_path = base + G_META_SUFFIX
+        self.g_vec4_path = base + G_VEC4_SUFFIX
         self.g_vec8_path = base + G_VEC8_SUFFIX
         self.g_nbr_path = base + G_NBR_SUFFIX
         self.g_ids_path = base + G_IDS_SUFFIX
         self.g_entry1_path = base + G_ENTRY1_SUFFIX
         self.g_entry2_path = base + G_ENTRY2_SUFFIX
+        self.g_entry1_v1_path = base + G_ENTRY1_V1_SUFFIX
+        self.g_entry2_v1_path = base + G_ENTRY2_V1_SUFFIX
         self.g_seed_path = base + G_SEED_SUFFIX
 
         if new_db:
