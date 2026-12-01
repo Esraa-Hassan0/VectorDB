@@ -108,14 +108,16 @@ def _pread_indexed_runs(
     return joined, len(joined)
 
 
-def _score_packed_4bit(packed: np.ndarray, lut: np.ndarray) -> np.ndarray:
-    """Score (N, 8) nibble-packed PQ16x4 codes against a (16, 16) LUT."""
-    scores = np.zeros(packed.shape[0], dtype=np.float32)
-    for b_idx in range(PQ_CODE_BYTES):
-        byte_col = packed[:, b_idx]
-        m = b_idx * 2
-        scores += lut[m, byte_col & 0x0F]
-        scores += lut[m + 1, byte_col >> 4]
+def _build_byte_lut(lut: np.ndarray) -> np.ndarray:
+    """Fold a (16, 16) nibble LUT into an (8, 256) byte LUT (hi=b>>4, lo=b&0xF)."""
+    return (lut[1::2, :, None] + lut[0::2, None, :]).reshape(PQ_CODE_BYTES, 256)
+
+
+def _score_packed_4bit(packed: np.ndarray, byte_lut: np.ndarray) -> np.ndarray:
+    """Score (N, 8) nibble-packed PQ16x4 codes against an (8, 256) byte LUT."""
+    scores = byte_lut[0, packed[:, 0]].copy()
+    for b_idx in range(1, PQ_CODE_BYTES):
+        scores += byte_lut[b_idx, packed[:, b_idx]]
     return scores
 
 
@@ -279,13 +281,13 @@ def retrieve_one(
         probed_lengths = probed_lengths[keep_idx]
         probed_basescores = probed_basescores[keep_idx]
 
-    # 4. Build Stage A (coarse) and Stage B (fine) 16x16 LUTs
+    # 4. Build Stage A (coarse) and Stage B (fine) 16x16 LUTs (+ 8x256 byte LUTs)
     q_sub = q_rot.reshape(M_SUBSPACES, SUB_DIM)
-    lut_coarse = np.einsum("md,mkd->mk", q_sub, cb1_i8) / cb1_scale
-    lut_fine = np.einsum("md,mkd->mk", q_sub, cb2_i8) / cb2_scale
+    lut_coarse = _build_byte_lut(np.einsum("md,mkd->mk", q_sub, cb1_i8) / cb1_scale)
+    lut_fine = _build_byte_lut(np.einsum("md,mkd->mk", q_sub, cb2_i8) / cb2_scale)
     dist_bytes += 2 * CODEBOOK_BYTES  # 2 x 1,024 B = 2,048 B
 
-    # 5. Stage A: Coarse 8-Byte PQ16x4 Scan
+    # 5. Stage A: Coarse 8-Byte PQ16x4 Scan (batched top-R_coarse merge)
     sort_lists = np.argsort(probed_offsets)
     probed_offsets = probed_offsets[sort_lists]
     probed_lengths = probed_lengths[sort_lists]
@@ -302,6 +304,28 @@ def retrieve_one(
 
     best_scores = np.empty(0, dtype=np.float32)
     best_idx = np.empty(0, dtype=np.int64)
+    buf_scores: list[np.ndarray] = []
+    buf_idx: list[np.ndarray] = []
+    buf_rows = 0
+
+    def _flush_stage_a() -> None:
+        nonlocal best_scores, best_idx, buf_scores, buf_idx, buf_rows
+        if not buf_scores:
+            return
+        if best_scores.size:
+            buf_scores.append(best_scores)
+            buf_idx.append(best_idx)
+        merged_scores = np.concatenate(buf_scores)
+        merged_idx = np.concatenate(buf_idx)
+        if merged_scores.size > R_coarse:
+            keep = np.argpartition(-merged_scores, R_coarse - 1)[:R_coarse]
+            merged_scores = merged_scores[keep]
+            merged_idx = merged_idx[keep]
+        best_scores = merged_scores
+        best_idx = merged_idx
+        buf_scores = []
+        buf_idx = []
+        buf_rows = 0
 
     fd_codes = os.open(db.codes_path, os.O_RDONLY)
     try:
@@ -323,25 +347,16 @@ def retrieve_one(
                 res_scores = _score_packed_4bit(packed, lut_coarse)
                 dist_bytes += take * PQ_CODE_BYTES
 
-                chunk_scores = base_score + res_scores
-                chunk_idx = np.arange(pos, pos + take, dtype=np.int64)
+                buf_scores.append(base_score + res_scores)
+                buf_idx.append(np.arange(pos, pos + take, dtype=np.int64))
+                buf_rows += take
 
-                if best_scores.size:
-                    merged_scores = np.concatenate((best_scores, chunk_scores))
-                    merged_idx = np.concatenate((best_idx, chunk_idx))
-                else:
-                    merged_scores = chunk_scores
-                    merged_idx = chunk_idx
+                if buf_rows >= SCAN_CHUNK_ROWS:
+                    _flush_stage_a()
 
-                if merged_scores.size > R_coarse:
-                    keep = np.argpartition(-merged_scores, R_coarse - 1)[:R_coarse]
-                    merged_scores = merged_scores[keep]
-                    merged_idx = merged_idx[keep]
-
-                best_scores = merged_scores
-                best_idx = merged_idx
                 pos += take
                 remaining -= take
+        _flush_stage_a()
     finally:
         os.close(fd_codes)
 
