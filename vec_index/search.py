@@ -122,6 +122,19 @@ def _score_packed_4bit(packed: np.ndarray, lut: np.ndarray) -> np.ndarray:
 def retrieve_one(
     db, query: np.ndarray, n_probe: int, top_k: int = 10
 ) -> tuple[list[int], int, int]:
+    """Dispatch: use the int8 navigation graph when its files exist, otherwise
+    fall back to the IVF-PQ pipeline below. The check is a plain file-existence
+    test; nothing is remembered between calls."""
+    if os.path.exists(db.g_meta_path):
+        from .graph_search import retrieve_one_graph
+
+        return retrieve_one_graph(db, query, n_probe, top_k)
+    return _retrieve_one_ivf(db, query, n_probe, top_k)
+
+
+def _retrieve_one_ivf(
+    db, query: np.ndarray, n_probe: int, top_k: int = 10
+) -> tuple[list[int], int, int]:
     """
     Approximate-nearest-neighbour search for a single query vector.
 

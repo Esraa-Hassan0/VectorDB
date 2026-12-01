@@ -64,3 +64,24 @@ OPQ_SAMPLE_ROWS = 200_000
 # Rows processed per pass while assigning, encoding and writing the index;
 # bounds peak build memory comfortably under 8 GB RAM.
 BUILD_BATCH_SIZE = 100_000
+
+# ======================================================================
+# Graph index (int8 navigation graph + exact band re-rank)
+# ======================================================================
+G_META_SUFFIX = ".g_meta.bin"      # header + per-dim int8 scales + entry scales
+G_VEC8_SUFFIX = ".g_vec8.i8"       # (N, 64) int8 scalar-quantised vectors, cluster-sorted order
+G_NBR_SUFFIX = ".g_nbr.u32"        # (N, R) uint32 neighbour lists, 0xFFFFFFFF = empty slot
+G_IDS_SUFFIX = ".g_ids.u32"        # (N,) internal position -> original DB row id
+G_ENTRY1_SUFFIX = ".g_entry1.i8"   # (G, 64) level-1 entry centroids, int8
+G_ENTRY2_SUFFIX = ".g_entry2.i8"   # (G*S, 64) level-2 entry centroids, int8
+G_SEED_SUFFIX = ".g_seed.u32"      # (G*S,) seed node (internal id) of each level-2 cell
+
+G_SUFFIXES = (
+    G_META_SUFFIX, G_VEC8_SUFFIX, G_NBR_SUFFIX, G_IDS_SUFFIX,
+    G_ENTRY1_SUFFIX, G_ENTRY2_SUFFIX, G_SEED_SUFFIX,
+)
+
+G_EMPTY = np.uint32(0xFFFFFFFF)
+# meta layout: float32[64] vector scales, float32 entry scale, uint32 N, uint32 R, uint32 G, uint32 S
+G_META_FLOATS = DIMENSION + 1
+G_META_BYTES = 4 * (G_META_FLOATS + 4)

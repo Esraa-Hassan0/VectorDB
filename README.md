@@ -319,3 +319,26 @@ the recall/cost trade-off.
   mentions a fourth `text_path` argument that the script ignores. The
   `build_test_set(..., exclude_existing_test_files=...)` option can exclude
   prior test sets but is not yet exposed as a CLI flag.
+
+---
+
+## Graph index (current default)
+
+The default index is now a disk-resident **proximity graph** (see `docs/design.tex`).
+`VecDB._build_index()` builds it; `retrieve_one()` uses it whenever
+`generated_index/<db>.g_meta.bin` exists and falls back to the old IVF-PQ path otherwise
+(`VecDB._build_ivf_index()` still builds the old index).
+
+Files written to `generated_index/` (about 3.9 GB for 20M rows):
+`.g_meta.bin`, `.g_vec8.i8`, `.g_nbr.u32`, `.g_ids.u32`, `.g_entry1.i8`, `.g_entry2.i8`, `.g_seed.u32`.
+Upload all seven; the meta file is written last, so an interrupted build is not mistaken for a finished one.
+
+```bash
+python -c "from vec_db import VecDB; VecDB('OpenSubtitles_en_20M_emb_64.dat', new_db=True)"   # build
+python tune_graph.py OpenSubtitles_en_20M_emb_64.dat test_1234_500_emb_64.dat                 # sweep + pick 7 knobs
+```
+
+The second argument of `retrieve_one` / `retrieve` is the **beam width L** (>= 10).
+Build quality knobs are the constants at the top of `vec_index/graph_build.py`
+(`POOL_CLUSTERS`, `NND_ROUNDS`, `M_CAND`, `R_FWD`, `R_MAX`); search constants are at the top of
+`vec_index/graph_search.py` (`BAND_Z`, `DEADLINE_S`).

@@ -44,7 +44,7 @@ def kmeans2(
         centroids /= np.linalg.norm(centroids, axis=1, keepdims=True) + 1e-12
 
     labels = np.empty(n, dtype=np.int32)
-    chunk_size = 50_000
+    chunk_size = int(max(1_000, min(50_000, 50_000_000 // max(1, k))))
 
     for _ in range(iter):
         c_norms_sq = np.einsum("ij,ij->i", centroids, centroids)
