@@ -263,24 +263,39 @@ if __name__ == "__main__":
     print(f"Benchmarking {test_size} queries from '{test_path}' against '{db_path}'\n")
     print(
         f"{'n_probe':>8} | {'Avg Recall@10':>13} | {'Avg Cost/Query':>16} | "
-        f"{'v=10log10(cost)':>15} | {'Avg Latency':>12} | {'Peak Memory':>12}"
+        f"{'v=10log10(cost)':>15} | {'Avg Latency':>12} | {'Max Latency':>12} | "
+        f"{'>3s':>4} | {'Peak Memory':>12}"
     )
-    print("-" * 92)
+    print("-" * 114)
 
     runs = []
+    total_timeouts = 0
     for p in n_probes:
-        t0 = time.time()
-        res, b, d = db.retrieve(Q, p, 10)
-        elapsed_ms = (time.time() - t0) * 1000.0
+        res = []
+        b = 0
+        d = 0
+        latencies_ms = []
+        for q in Q:
+            tq0 = time.perf_counter()
+            r_q, b_q, d_q = db.retrieve_one(q, p, 10)
+            latencies_ms.append((time.perf_counter() - tq0) * 1000.0)
+            res.append(r_q)
+            b += b_q
+            d += d_q
+
         avg_cost = total_cost(b, d) / test_size
         v = 10.0 * np.log10(max(avg_cost, 1e-12))
         rec = recall_at_k(res, truth)
-        avg_lat = elapsed_ms / test_size
+        avg_lat = float(np.mean(latencies_ms))
+        max_lat = float(np.max(latencies_ms))
+        n_over_3s = int(sum(1 for lat in latencies_ms if lat > 3000.0))
+        total_timeouts += n_over_3s
         peak_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         runs.append((p, rec, avg_cost, v))
         print(
             f"{p:>8d} | {rec:>13.4f} | {avg_cost:>16,.2f} | "
-            f"{v:>15.4f} | {avg_lat:>9.2f} ms | {peak_kb:>9,d} KB"
+            f"{v:>15.4f} | {avg_lat:>9.2f} ms | {max_lat:>9.2f} ms | "
+            f"{n_over_3s:>4d} | {peak_kb:>9,d} KB"
         )
 
     targets = (0.75, 0.80, 0.85, 0.90, 0.95, 0.98, 0.99)
@@ -299,5 +314,13 @@ if __name__ == "__main__":
 
     mean_v = float(np.mean([v for _, _, _, v in runs]))
     official_score = float(np.mean(target_vs))
-    print("-" * 92)
-    print(f"Avg v across {len(runs)} runs : {mean_v:.4f}")
+    print("-" * 114)
+    print(f"Avg v across {len(runs)} runs     : {mean_v:.4f}")
+    if missed:
+        missed_str = ", ".join(f"{t:.2f}" for t in missed)
+        print(
+            f"Official 7-target score : {official_score:.4f} (MISSED: {missed_str})"
+        )
+    else:
+        print(f"Official 7-target score : {official_score:.4f} (7/7 targets met)")
+    print(f"Queries > 3.0s limit    : {total_timeouts}")
