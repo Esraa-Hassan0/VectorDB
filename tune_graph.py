@@ -36,7 +36,7 @@ from vec_index import start_tracking, stop_tracking
 DIM = 64
 TARGETS = (0.75, 0.80, 0.85, 0.90, 0.95, 0.98, 0.99)
 PENALTY = 7.12e9
-DEFAULT_KNOBS = "15,20,30,40,60,80,100,140,200,300,450,700,1000,1500,2200"
+DEFAULT_KNOBS = "15,25,40,60,90,130,200,300,450,700,1000,1500,2200,3500"
 LATENCY_LIMIT_S = 2.8   # flag anything close to the 3 s hard limit
 
 

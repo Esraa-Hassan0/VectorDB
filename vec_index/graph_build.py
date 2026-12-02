@@ -1,17 +1,18 @@
-"""Offline build of the rotated int4 navigation graph index.
+"""Offline build of the Sign-FWHT int4 navigation graph index.
 
-Steps (all streaming; peak RAM stays ~1.5 GB even for 20M rows):
-  1. spherical k-means on a sample -> K clusters of ~CLUSTER_ROWS rows;
-     rows are renumbered cluster by cluster (neighbouring rows sit close in
-     the files, which keeps real disk reads local)
-  2. global-mean centering + PCA-Hadamard rotation (float16) + 1D Lloyd-Max
-     4-bit scalar quantizer (32 B/row) with empirical sigma calibration
-  3. candidate kNN: every row is compared (exactly, BLAS) with all rows of the
-     T clusters nearest to its own cluster
-  4. NN-descent style refinement with unique-ID batching & BLAS SGEMM
-  5. Vamana alpha-RNG diversification of each candidate list down to R_FWD edges
+Steps (all streaming; peak RAM stays ~2-3 GB even for 20M rows):
+  1. two-level spherical k-means on a sample -> G super-groups x S child
+     clusters (160 x 80 = 12,800 clusters for 20M); rows are renumbered cluster
+     by cluster so neighbouring rows sit close on disk
+  2. global-mean centering + sign-FWHT + 16-level Lloyd-Max 4-bit scalar
+     quantizer (32 B/row) with empirical sigma calibration
+  3. candidate kNN: every row is compared (BLAS) against POOL_CLUSTERS nearest
+     clusters
+  4. NN-descent refinement with unique-ID deduplication & BLAS SGEMM
+  5. multi-scale bridge injection (medium + far cluster reps) + Vamana
+     alpha-RNG diversification down to R_FWD edges
   6. strided reverse-edge merge (undirected links) up to R_MAX edges
-  7. packed int4 vectors, original-id table, two-level entry structure
+  7. packed int4 vectors, int4 two-level entry centroids & seeds, metadata
 """
 
 from __future__ import annotations
@@ -22,34 +23,29 @@ import shutil
 
 import numpy as np
 
-from .build import kmeans2
 from .config import (
     DIMENSION,
     G_EMPTY,
     G_INT4_LEVELS,
-    ROW_BYTES,
 )
 from .progress import step_logger
 
-CLUSTER_ROWS = 1600     # average rows per build cluster
-POOL_CLUSTERS = 14      # candidate pool = this many nearest clusters (incl. own)
-M_CAND = 48             # candidates kept per row before pruning
-R_FWD = 20              # diversified forward edges
-R_MAX = 26              # final degree incl. reverse edges
-ALPHA_RNG = 1.15        # Vamana alpha-RNG parameter (>1 keeps diverse shortcuts)
-NND_ROUNDS = 3
-ENTRY_G = 48
-ENTRY_S = 16
+CLUSTER_ROWS = 1600     # target rows per build cluster on smaller DBs
+POOL_CLUSTERS = 24      # candidate pool = this many nearest clusters (incl. own)
+M_CAND = 64             # refined kNN candidates kept per row before bridge merge
+M_BRIDGE = 16           # medium + far cluster bridge candidates injected per row
+R_FWD = 24              # diversified forward edges
+R_MAX = 32              # final degree incl. reverse edges
+ALPHA_RNG = 1.25        # Vamana alpha-RNG parameter (>1 keeps diverse bridges)
+NND_ROUNDS = 4
+ENTRY_G = 160
+ENTRY_S = 80
 BATCH = 100_000
 
 
 def _norm_rows(x: np.ndarray) -> np.ndarray:
     x = np.asarray(x, dtype=np.float32)
     return x / (np.linalg.norm(x, axis=1, keepdims=True) + 1e-12)
-
-
-def _read_block(mm: np.ndarray, a: int, b: int) -> np.ndarray:
-    return _norm_rows(mm[a:b])
 
 
 def _kmeans_spherical(data: np.ndarray, k: int, n_iter: int = 8, seed: int = 0) -> np.ndarray:
@@ -142,22 +138,57 @@ def _fit_int4_quantizer(samp: np.ndarray, rng, log):
 
 
 def _cluster_and_order(mm: np.ndarray, N: int, log, rng):
-    K = min(N, max(8, N // CLUSTER_ROWS))
-    n_samp = int(min(N, max(40 * K, 100_000), 600_000))
+    """Two-level spherical clustering producing (G*S) balanced clusters + entry hierarchy."""
+    if N >= 1_000_000:
+        G, S = ENTRY_G, ENTRY_S
+    else:
+        k_tgt = max(8, min(N // 16, N // CLUSTER_ROWS))
+        G = max(2, min(ENTRY_G, int(round(np.sqrt(k_tgt * 2)))))
+        S = max(2, min(ENTRY_S, k_tgt // G))
+    K = G * S
+
+    n_samp = int(min(N, max(45 * K, 150_000), 600_000))
     idx = np.sort(rng.choice(N, size=n_samp, replace=False))
     samp = _norm_rows(mm[idx])
-    log(f"k-means: K={K}, sample={n_samp}")
-    C = _kmeans_spherical(samp, K, n_iter=8, seed=0)
+    log(f"2-level k-means: G={G} x S={S} (K={K}), sample={n_samp}")
 
+    C1 = _kmeans_spherical(samp, G, n_iter=12, seed=1)
+    l1 = np.argmax(samp @ C1.T, axis=1)
+    C2 = np.zeros((K, DIMENSION), dtype=np.float32)
+    for g in range(G):
+        pts = samp[l1 == g]
+        if len(pts) < S * 2:
+            extra = samp[rng.choice(len(samp), size=min(len(samp), S * 4), replace=False)]
+            pts = np.concatenate([pts, extra]) if len(pts) else extra
+        C2[g * S:(g + 1) * S] = _kmeans_spherical(pts, S, n_iter=10, seed=2 + g)
+
+    # Re-align super centroids to child means so entry routing matches child clusters
+    C1 = _norm_rows(C2.reshape(G, S, DIMENSION).mean(axis=1))
+
+    # Fast hierarchical assignment: score G supers -> pick top n_probe_g -> score n_probe_g * S children
+    n_probe_g = min(G, 10)
+    C2_grp = C2.reshape(G, S, DIMENSION)
     labels = np.empty(N, dtype=np.int32)
-    step = int(max(1000, min(BATCH, 50_000_000 // max(1, K))))
+    step = 50_000
     for s in range(0, N, step):
         e = min(N, s + step)
-        labels[s:e] = np.argmax(_read_block(mm, s, e) @ C.T, axis=1)
+        xb = _norm_rows(mm[s:e])
+        if n_probe_g == G:
+            labels[s:e] = np.argmax(xb @ C2.T, axis=1)
+        else:
+            s_sup = xb @ C1.T
+            top_g = np.argpartition(-s_sup, n_probe_g - 1, axis=1)[:, :n_probe_g]
+            # (b, n_probe_g, S, D) vs (b, D) -> (b, n_probe_g * S)
+            cand_c = C2_grp[top_g].reshape(e - s, n_probe_g * S, DIMENSION)
+            sc = (cand_c @ xb[:, :, None])[..., 0]
+            j = np.argmax(sc, axis=1)
+            g_pick = top_g[np.arange(e - s), j // S]
+            labels[s:e] = g_pick * S + (j % S)
+
     order = np.argsort(labels, kind="stable").astype(np.uint32)
     lab_sorted = labels[order]
     del labels
-    return C, order, lab_sorted, samp
+    return C1, C2, G, S, order, lab_sorted, samp
 
 
 def _write_sorted_f16(mm: np.ndarray, order: np.ndarray, path: str, N: int):
@@ -173,16 +204,24 @@ def _write_sorted_f16(mm: np.ndarray, order: np.ndarray, path: str, N: int):
     return out
 
 
-def _knn_candidates(X, lab_sorted, C, nbr_path: str, N: int, log):
-    K = len(C)
+def _knn_candidates(X, lab_sorted, C2, nbr_path: str, N: int, log):
+    K = len(C2)
     starts = np.searchsorted(lab_sorted, np.arange(K + 1))
     T = min(POOL_CLUSTERS, K)
     near = np.empty((K, T), dtype=np.int64)
+    n_mid = min(128, max(0, K - T))
+    mid_clusters = np.empty((K, max(1, n_mid)), dtype=np.int32)
+
     for s in range(0, K, 1000):
         e = min(K, s + 1000)
-        sc = C[s:e] @ C.T
+        sc = C2[s:e] @ C2.T
         sc[np.arange(e - s), np.arange(s, e)] = 2.0
-        near[s:e] = np.argpartition(-sc, T - 1, axis=1)[:, :T]
+        o = np.argsort(-sc, axis=1)
+        near[s:e] = o[:, :T]
+        if n_mid > 0:
+            mid_clusters[s:e] = o[:, T:T + n_mid].astype(np.int32)
+        else:
+            mid_clusters[s:e] = 0
 
     nbr = np.lib.format.open_memmap(nbr_path, mode="w+", dtype=np.int32, shape=(N, M_CAND))
     for c in range(K):
@@ -205,12 +244,12 @@ def _knn_candidates(X, lab_sorted, C, nbr_path: str, N: int, log):
         for s in range(a, b, blk):
             e = min(b, s + blk)
             rows_n = e - s
-            S = X[s:e].astype(np.float32) @ P.T
+            S_mat = X[s:e].astype(np.float32) @ P.T
             diag_cols = own_off + (s - a) + np.arange(rows_n)
-            S[np.arange(rows_n), diag_cols] = -9.0
+            S_mat[np.arange(rows_n), diag_cols] = -9.0
 
-            part = np.argpartition(-S, m - 1, axis=1)[:, :m]
-            ps = np.take_along_axis(S, part, 1)
+            part = np.argpartition(-S_mat, m - 1, axis=1)[:, :m]
+            ps = np.take_along_axis(S_mat, part, 1)
             o = np.argsort(-ps, axis=1)
             part = np.take_along_axis(part, o, 1)
             out = np.full((rows_n, M_CAND), -1, dtype=np.int32)
@@ -219,10 +258,10 @@ def _knn_candidates(X, lab_sorted, C, nbr_path: str, N: int, log):
         if c % 500 == 0:
             log(f"  candidates: cluster {c}/{K}")
     nbr.flush()
-    return nbr
+    return nbr, starts, mid_clusters
 
 
-def _nnd_round(X, nbr_in, nbr_out, N: int, k1: int = 12, k2: int = 12, B: int = 500):
+def _nnd_round(X, nbr_in, nbr_out, N: int, k1: int = 12, k2: int = 14, B: int = 500):
     for s0 in range(0, N, B):
         e = min(N, s0 + B)
         b = e - s0
@@ -240,7 +279,7 @@ def _nnd_round(X, nbr_in, nbr_out, N: int, k1: int = 12, k2: int = 12, B: int = 
             cand = nb.copy()
 
         valid = cand >= 0
-        S = np.full(cand.shape, -9.0, dtype=np.float32)
+        S_mat = np.full(cand.shape, -9.0, dtype=np.float32)
         c_vals = cand[valid]
         if len(c_vals):
             u_c, inv_c = np.unique(c_vals, return_inverse=True)
@@ -249,14 +288,14 @@ def _nnd_round(X, nbr_in, nbr_out, N: int, k1: int = 12, k2: int = 12, B: int = 
             row_idx = np.repeat(np.arange(b), valid.sum(axis=1))
             if len(u_c) <= 10_000:
                 S_u = X_b @ U.T
-                S[valid] = S_u[row_idx, inv_c]
+                S_mat[valid] = S_u[row_idx, inv_c]
             else:
-                S[valid] = np.sum(U[inv_c] * X_b[row_idx], axis=1)
+                S_mat[valid] = np.sum(U[inv_c] * X_b[row_idx], axis=1)
 
-        S[cand == np.arange(s0, e)[:, None]] = -9.0
+        S_mat[cand == np.arange(s0, e)[:, None]] = -9.0
         o = np.argsort(cand, axis=1)
         cs = np.take_along_axis(cand, o, 1)
-        ss = np.take_along_axis(S, o, 1)
+        ss = np.take_along_axis(S_mat, o, 1)
         dup = np.zeros_like(cs, dtype=bool)
         dup[:, 1:] = cs[:, 1:] == cs[:, :-1]
         ss[dup] = -9.0
@@ -277,40 +316,94 @@ def _nnd_round(X, nbr_in, nbr_out, N: int, k1: int = 12, k2: int = 12, B: int = 
             nbr_out[s0:e] = tc.astype(np.int32)
 
 
-def _prune(X, nbr_in, out_path: str, N: int, alpha: float = ALPHA_RNG, B: int = 1000):
+def _prune_with_bridges(
+    X, nbr_in, out_path: str, starts: np.ndarray, mid_clusters: np.ndarray,
+    N: int, rng, log, alpha: float = ALPHA_RNG, B: int = 800,
+):
+    """Inject medium+far cluster bridge candidates and run Vamana alpha-RNG pruning."""
+    K = len(starts) - 1
+    rep = np.full((K, 8), -1, dtype=np.int32)
+    for c in range(K):
+        a, b = int(starts[c]), int(starts[c + 1])
+        if b > a:
+            pick = np.linspace(a, b - 1, min(8, b - a), dtype=np.int32)
+            rep[c, :len(pick)] = pick
+    all_reps = rep[rep >= 0]
+
     out = np.lib.format.open_memmap(out_path, mode="w+", dtype=np.int32, shape=(N, R_FWD))
     inv_a2 = 1.0 / (alpha * alpha)
-    for s0 in range(0, N, B):
-        e = min(N, s0 + B)
-        b = e - s0
-        nb = np.asarray(nbr_in[s0:e])
-        valid = nb >= 0
-        V = np.zeros((b, M_CAND, DIMENSION), dtype=np.float32)
-        v_vals = nb[valid]
-        if len(v_vals):
-            u_nb, inv = np.unique(v_vals, return_inverse=True)
-            U = X[u_nb].astype(np.float32)
-            V[valid] = U[inv]
+    W_tot = M_CAND + M_BRIDGE
+    n_mid_br = 12
+    n_far_br = M_BRIDGE - n_mid_br
 
-        X_b = X[s0:e].astype(np.float32)
-        sq = (V @ X_b[:, :, None])[..., 0]
-        P = V @ V.swapaxes(1, 2)
-        keep = np.zeros((b, M_CAND), dtype=bool)
-        cnt = np.zeros(b, dtype=np.int32)
-        for j in range(M_CAND):
-            ok = valid[:, j] & (cnt < R_FWD)
-            if j > 0:
-                thresh = 1.0 - (1.0 - sq[:, j:j + 1]) * inv_a2
-                dom = (keep[:, :j] & (P[:, :j, j] > thresh)).any(axis=1)
-                ok &= ~dom
-            keep[:, j] = ok
-            cnt += ok
-        key = np.where(keep, 0, np.where(valid, 1, 2)) * M_CAND + np.arange(M_CAND)[None, :]
-        o = np.argsort(key, axis=1)[:, :R_FWD]
-        sel = np.take_along_axis(nb, o, 1)
-        selkey = np.take_along_axis(np.where(keep, 0, np.where(valid, 1, 2)), o, 1)
-        sel[selkey == 2] = -1
-        out[s0:e] = sel
+    for c in range(K):
+        ca, cb = int(starts[c]), int(starts[c + 1])
+        if cb == ca:
+            continue
+        m_pool = rep[mid_clusters[c]].ravel()
+        m_pool = m_pool[m_pool >= 0]
+        if len(m_pool) == 0:
+            m_pool = all_reps
+
+        for s0 in range(ca, cb, B):
+            e = min(cb, s0 + B)
+            b = e - s0
+            nb_knn = np.asarray(nbr_in[s0:e])
+            m_br = rng.choice(m_pool, size=(b, n_mid_br), replace=True).astype(np.int32)
+            f_br = rng.choice(all_reps, size=(b, n_far_br), replace=True).astype(np.int32)
+            cand = np.concatenate([nb_knn, m_br, f_br], axis=1)
+
+            valid = cand >= 0
+            S_mat = np.full(cand.shape, -9.0, dtype=np.float32)
+            v_vals = cand[valid]
+            X_b = X[s0:e].astype(np.float32)
+            if len(v_vals):
+                u_nb, inv = np.unique(v_vals, return_inverse=True)
+                U = X[u_nb].astype(np.float32)
+                row_idx = np.repeat(np.arange(b), valid.sum(axis=1))
+                S_mat[valid] = np.sum(U[inv] * X_b[row_idx], axis=1)
+
+            S_mat[cand == np.arange(s0, e)[:, None]] = -9.0
+            # Deduplicate IDs before sorting by similarity descending
+            o_id = np.argsort(cand, axis=1)
+            cs_id = np.take_along_axis(cand, o_id, 1)
+            ss_id = np.take_along_axis(S_mat, o_id, 1)
+            dup = np.zeros_like(cs_id, dtype=bool)
+            dup[:, 1:] = cs_id[:, 1:] == cs_id[:, :-1]
+            ss_id[dup] = -9.0
+
+            o_sim = np.argsort(-ss_id, axis=1)
+            cand_sorted = np.take_along_axis(cs_id, o_sim, 1)
+            sq = np.take_along_axis(ss_id, o_sim, 1)
+            valid2 = sq > -9.0
+            cand_sorted[~valid2] = -1
+
+            V = np.zeros((b, W_tot, DIMENSION), dtype=np.float32)
+            v2_vals = cand_sorted[valid2]
+            if len(v2_vals):
+                u2, inv2 = np.unique(v2_vals, return_inverse=True)
+                V[valid2] = X[u2].astype(np.float32)[inv2]
+
+            P = V @ V.swapaxes(1, 2)
+            keep = np.zeros((b, W_tot), dtype=bool)
+            cnt = np.zeros(b, dtype=np.int32)
+            for j in range(W_tot):
+                ok = valid2[:, j] & (cnt < R_FWD)
+                if j > 0:
+                    thresh = 1.0 - (1.0 - sq[:, j:j + 1]) * inv_a2
+                    dom = (keep[:, :j] & (P[:, :j, j] > thresh)).any(axis=1)
+                    ok &= ~dom
+                keep[:, j] = ok
+                cnt += ok
+
+            key = np.where(keep, 0, np.where(valid2, 1, 2)) * W_tot + np.arange(W_tot)[None, :]
+            o = np.argsort(key, axis=1)[:, :R_FWD]
+            sel = np.take_along_axis(cand_sorted, o, 1)
+            selkey = np.take_along_axis(np.where(keep, 0, np.where(valid2, 1, 2)), o, 1)
+            sel[selkey == 2] = -1
+            out[s0:e] = sel
+        if c % 1000 == 0:
+            log(f"  prune+bridges: cluster {c}/{K}")
     out.flush()
     return out
 
@@ -365,32 +458,16 @@ def _add_reverse(fwd, final_path: str, N: int, log, chunk: int = 2_000_000):
     return out
 
 
-def _entry(X, N: int, rng, log):
-    n_samp = min(N, 250_000)
-    idx = np.sort(rng.choice(N, size=n_samp, replace=False))
-    samp = X[idx].astype(np.float32)
-    G = min(ENTRY_G, max(2, n_samp // 64))
-    S = min(ENTRY_S, max(2, n_samp // (G * 4)))
-    C1, lab1 = kmeans2(samp, G, iter=10, seed=1, spherical=True)
-    C2 = np.zeros((G * S, DIMENSION), dtype=np.float32)
-    for g in range(G):
-        pts = samp[lab1 == g]
-        if len(pts) < S:
-            pts = np.concatenate([pts, samp[rng.choice(len(samp), S, replace=True)]])
-        c, _ = kmeans2(pts, S, iter=8, seed=2 + g, spherical=True)
-        C2[g * S:(g + 1) * S] = c
-
-    best = np.full(G * S, -1, dtype=np.int64)
-    bests = np.full(G * S, -9.0, dtype=np.float32)
-    for s in range(0, N, BATCH):
-        e = min(N, s + BATCH)
-        sc = C2 @ X[s:e].astype(np.float32).T
-        j = np.argmax(sc, axis=1)
-        v = sc[np.arange(len(C2)), j]
-        upd = v > bests
-        best[upd] = j[upd] + s
-        bests[upd] = v[upd]
-    return C1.astype(np.float32), C2, best.astype(np.uint32), G, S
+def _compute_seeds(X, C2: np.ndarray, starts: np.ndarray) -> np.ndarray:
+    """One linear scan over cluster-sorted X to pick each cell's medoid seed node."""
+    K = len(C2)
+    seeds = np.zeros(K, dtype=np.uint32)
+    for c in range(K):
+        a, b = int(starts[c]), int(starts[c + 1])
+        if b > a:
+            sc = X[a:b].astype(np.float32) @ C2[c]
+            seeds[c] = np.uint32(a + int(np.argmax(sc)))
+    return seeds
 
 
 def _encode_int4(vecs: np.ndarray, mu: np.ndarray, signs_f: np.ndarray, bounds: np.ndarray) -> np.ndarray:
@@ -407,7 +484,6 @@ def build_graph_index(db, log=None):
     tmp = os.path.join(os.path.dirname(db.g_meta_path), "_build_tmp")
     os.makedirs(tmp, exist_ok=True)
 
-    # Remove stale legacy v1 files if rebuilding
     for attr in ("g_vec8_path", "g_entry1_v1_path", "g_entry2_v1_path"):
         p = getattr(db, attr, None)
         if p and os.path.exists(p):
@@ -415,8 +491,8 @@ def build_graph_index(db, log=None):
     if os.path.exists(db.g_meta_path):
         os.remove(db.g_meta_path)
 
-    C, order, lab_sorted, samp = _cluster_and_order(mm, N, log, rng)
-    log("rows ordered by cluster")
+    C1, C2, G, S, order, lab_sorted, samp = _cluster_and_order(mm, N, log, rng)
+    log("rows ordered by 2-level clusters")
     X = _write_sorted_f16(mm, order, os.path.join(tmp, "x16.npy"), N)
     log("sorted fp16 copy written")
 
@@ -424,8 +500,13 @@ def build_graph_index(db, log=None):
     del samp
     gc.collect()
 
-    nbr0 = _knn_candidates(X, lab_sorted, C, os.path.join(tmp, "nbr0.npy"), N, log)
+    nbr0, starts, mid_clusters = _knn_candidates(
+        X, lab_sorted, C2, os.path.join(tmp, "nbr0.npy"), N, log
+    )
+    del lab_sorted
+    gc.collect()
     log("candidate lists done")
+
     nbr_a = nbr0
     nbr_b = np.lib.format.open_memmap(
         os.path.join(tmp, "nbr1.npy"), mode="w+", dtype=np.int32, shape=(N, M_CAND)
@@ -435,16 +516,17 @@ def build_graph_index(db, log=None):
         nbr_a, nbr_b = nbr_b, nbr_a
         log(f"nn-descent round {r + 1}/{NND_ROUNDS}")
 
-    fwd = _prune(X, nbr_a, os.path.join(tmp, "fwd.npy"), N)
-    log("diversified forward edges done")
-    del nbr_a, nbr_b, nbr0
+    fwd = _prune_with_bridges(
+        X, nbr_a, os.path.join(tmp, "fwd.npy"), starts, mid_clusters, N, rng, log
+    )
+    log("diversified forward + bridge edges done")
+    del nbr_a, nbr_b, nbr0, mid_clusters
     gc.collect()
 
     final = _add_reverse(fwd, os.path.join(tmp, "nbr_final.npy"), N, log)
     del fwd
     gc.collect()
 
-    # ---- write the final index files ---------------------------------
     with open(db.g_nbr_path, "wb") as f:
         for s in range(0, N, BATCH):
             f.write(np.ascontiguousarray(final[s:s + BATCH]).tobytes())
@@ -458,13 +540,12 @@ def build_graph_index(db, log=None):
     order.astype(np.uint32).tofile(db.g_ids_path)
     log("graph / int4 / id files written")
 
-    C1, C2, seeds, G, S = _entry(X, N, rng, log)
+    seeds = _compute_seeds(X, C2, starts)
     e_scale = 1.0
     _encode_int4(C1, mu, signs_f, bounds).tofile(db.g_entry1_path)
     _encode_int4(C2, mu, signs_f, bounds).tofile(db.g_entry2_path)
     seeds.astype(np.uint32).tofile(db.g_seed_path)
 
-    # Meta is written last so an interrupted build is never treated as complete
     with open(db.g_meta_path, "wb") as f:
         f.write(signs.astype(np.int8).tobytes())
         f.write(mu.astype(np.float32).tobytes())

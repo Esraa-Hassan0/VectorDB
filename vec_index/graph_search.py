@@ -168,7 +168,19 @@ def retrieve_one_graph(db, query: np.ndarray, knob: int, top_k: int = 10):
         else:
             s1 = np.frombuffer(buf, dtype=np.int8).reshape(G, DIMENSION).astype(np.float32) @ q_entry
 
-        n_groups = min(G, 2 if L <= 32 else (3 if L <= 192 else 4))
+        if L <= 48:
+            n_groups = min(G, 3)
+            n_seeds_tgt = 6
+        elif L <= 200:
+            n_groups = min(G, 5)
+            n_seeds_tgt = 8
+        elif L <= 600:
+            n_groups = min(G, 7)
+            n_seeds_tgt = 12
+        else:
+            n_groups = min(G, 10)
+            n_seeds_tgt = 16
+
         top_g = np.sort(np.argpartition(-s1, n_groups - 1)[:n_groups] if n_groups < G else np.arange(G))
 
         fd = os.open(entry2_path, os.O_RDONLY)
@@ -185,7 +197,7 @@ def retrieve_one_graph(db, query: np.ndarray, knob: int, top_k: int = 10):
             s2 = np.frombuffer(e2_buf, dtype=np.int8).reshape(n_c2, DIMENSION).astype(np.float32) @ q_entry
 
         cell_ids = np.concatenate([np.arange(int(g) * S, (int(g) + 1) * S, dtype=np.int64) for g in top_g])
-        n_seeds = min(len(cell_ids), 4 if L <= 32 else (6 if L <= 192 else 8))
+        n_seeds = min(len(cell_ids), n_seeds_tgt)
         best_cells = np.sort(
             cell_ids[np.argpartition(-s2, n_seeds - 1)[:n_seeds] if n_seeds < len(cell_ids) else np.arange(len(cell_ids))]
         )
@@ -219,8 +231,6 @@ def retrieve_one_graph(db, query: np.ndarray, knob: int, top_k: int = 10):
         cand_heap = []
         R_pool = max(L, min(96, L + 64))
         rerank_heap = [] if R_pool > L else None
-        top_m = min(20, L)
-        top_m_heap = []
 
         for v, sv in zip(s_ids.tolist(), s_sc.tolist()):
             if len(beam_heap) < L:
@@ -234,31 +244,12 @@ def retrieve_one_graph(db, query: np.ndarray, knob: int, top_k: int = 10):
                     heapq.heappush(rerank_heap, (sv, v))
                 elif sv > rerank_heap[0][0]:
                     heapq.heapreplace(rerank_heap, (sv, v))
-            if len(top_m_heap) < top_m:
-                heapq.heappush(top_m_heap, sv)
-            elif sv > top_m_heap[0]:
-                heapq.heapreplace(top_m_heap, sv)
 
         row_bytes = R * 4
-        read_deg = min(R, 20) if (version == "v2" and L <= 48 and R > 20) else R
-        read_nbr_bytes = read_deg * 4
         empty_u32 = int(G_EMPTY)
-        n_exp = 0
-        no_improve = 0
-        min_exp = max(28, L // 2) if L < 120 else max(32, L // 3)
-        patience = max(20, L // 3) if L < 120 else max(24, L // 4)
-        enable_early_stop = L >= 64
 
         while cand_heap:
             if time.perf_counter() - t_start > SEARCH_DEADLINE_S:
-                break
-            if (
-                enable_early_stop
-                and n_exp >= min_exp
-                and no_improve >= patience
-                and len(top_m_heap) >= top_m
-                and -cand_heap[0][0] < top_m_heap[0] - 2.5 * sigma
-            ):
                 break
 
             thresh = beam_heap[0][0] if len(beam_heap) >= L else -1e30
@@ -273,30 +264,22 @@ def retrieve_one_graph(db, query: np.ndarray, knob: int, top_k: int = 10):
             if not take:
                 break
 
-            n_exp += len(take)
             if len(take) == 1:
-                nbr_buf = pread(fd_nbr, read_nbr_bytes, take[0] * row_bytes)
+                nbr_buf = pread(fd_nbr, row_bytes, take[0] * row_bytes)
                 bytes_read += len(nbr_buf)
-            elif read_deg == R:
+            else:
                 take_arr = np.sort(np.asarray(take, dtype=np.int64))
                 nbr_buf, br_n = _pread_indexed_runs(fd_nbr, take_arr, row_bytes)
                 bytes_read += br_n
-            else:
-                take_arr = np.sort(np.asarray(take, dtype=np.int64))
-                chunks = [pread(fd_nbr, read_nbr_bytes, int(u) * row_bytes) for u in take_arr]
-                nbr_buf = b"".join(chunks)
-                bytes_read += len(nbr_buf)
 
             cand_set = set(np.frombuffer(nbr_buf, dtype=np.uint32).tolist())
             cand_set.discard(empty_u32)
             new = list(cand_set - seen)
             if not new:
-                no_improve += len(take)
                 continue
             seen.update(new)
 
             n_ids, n_sc = read_vecs_sorted(new)
-            improved = False
             b_full = len(beam_heap) >= L
             r_full = rerank_heap is not None and len(rerank_heap) >= R_pool
 
@@ -316,15 +299,6 @@ def retrieve_one_graph(db, query: np.ndarray, knob: int, top_k: int = 10):
                     elif sv > rerank_heap[0][0]:
                         heapq.heapreplace(rerank_heap, (sv, v))
 
-                if len(top_m_heap) < top_m:
-                    heapq.heappush(top_m_heap, sv)
-                    improved = True
-                elif sv > top_m_heap[0]:
-                    heapq.heapreplace(top_m_heap, sv)
-                    improved = True
-
-            no_improve = 0 if improved else (no_improve + len(take))
-
         # ---------------- 4. exact membership re-rank ---------------------
         pool = rerank_heap if rerank_heap is not None else beam_heap
         if not pool:
@@ -341,7 +315,8 @@ def retrieve_one_graph(db, query: np.ndarray, knob: int, top_k: int = 10):
             bytes_read += br_id
             return [int(x) for x in fin_ids[:k]], int(bytes_read), int(dist_bytes)
 
-        delta = BAND_Z * sigma
+        band_z = BAND_Z + 1.2 * min(1.0, L / 400.0)
+        delta = band_z * sigma
         t = float(sc[k - 1])
         sure = np.flatnonzero(sc > t + delta)[:k]
         need = k - len(sure)
@@ -355,8 +330,8 @@ def retrieve_one_graph(db, query: np.ndarray, knob: int, top_k: int = 10):
         mask[sure] = False
         mask &= sc >= t - delta
         band = np.flatnonzero(mask)
-        max_cap = 16 if elapsed > RERANK_CLAMP_S else 96
-        band_cap = max(need, min(len(band), 2 * k + L // 8, max_cap))
+        max_cap = 16 if elapsed > RERANK_CLAMP_S else min(160, 48 + L // 8)
+        band_cap = max(need, min(len(band), 2 * k + L // 6, max_cap))
         band = band[:band_cap]
 
         if len(band) <= need:
