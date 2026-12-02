@@ -64,3 +64,36 @@ OPQ_SAMPLE_ROWS = 200_000
 # Rows processed per pass while assigning, encoding and writing the index;
 # bounds peak build memory comfortably under 8 GB RAM.
 BUILD_BATCH_SIZE = 100_000
+
+# ======================================================================
+# Graph index (Sign-FWHT int4 navigation graph + exact band re-rank)
+# ======================================================================
+G_META_SUFFIX = ".g_meta.bin"      # header + signs + mean + levels + scales
+G_VEC4_SUFFIX = ".g_vec4.i4"       # (N, 32) packed 4-bit Lloyd-Max vectors, cluster-sorted
+G_VEC8_SUFFIX = ".g_vec8.i8"       # legacy (N, 64) int8 scalar-quantised vectors
+G_NBR_SUFFIX = ".g_nbr.u32"        # (N, R) uint32 neighbour lists, 0xFFFFFFFF = empty slot
+G_IDS_SUFFIX = ".g_ids.u32"        # (N,) internal position -> original DB row id
+G_ENTRY1_SUFFIX = ".g_entry1.i4"   # (G, 32) level-1 entry centroids, packed int4
+G_ENTRY2_SUFFIX = ".g_entry2.i4"   # (G*S, 32) level-2 entry centroids, packed int4
+G_ENTRY1_V1_SUFFIX = ".g_entry1.i8"
+G_ENTRY2_V1_SUFFIX = ".g_entry2.i8"
+G_SEED_SUFFIX = ".g_seed.u32"      # (G*S,) seed node (internal id) of each level-2 cell
+
+G_SUFFIXES = (
+    G_META_SUFFIX, G_VEC4_SUFFIX, G_NBR_SUFFIX, G_IDS_SUFFIX,
+    G_ENTRY1_SUFFIX, G_ENTRY2_SUFFIX, G_SEED_SUFFIX,
+)
+G_LEGACY_SUFFIXES = (
+    G_META_SUFFIX, G_VEC8_SUFFIX, G_NBR_SUFFIX, G_IDS_SUFFIX,
+    G_ENTRY1_V1_SUFFIX, G_ENTRY2_V1_SUFFIX, G_SEED_SUFFIX,
+)
+
+G_EMPTY = np.uint32(0xFFFFFFFF)
+G_VEC4_BYTES = DIMENSION // 2      # 32 B packed int4 per vector
+G_INT4_LEVELS = 16
+# Legacy v1 meta: float32[64] vector scales, float32 entry scale, uint32[4] (N, R, G, S)
+G_META_FLOATS = DIMENSION + 1
+G_META_BYTES = 4 * (G_META_FLOATS + 4)
+# V2 meta: int8[64] signs (64 B) + float32[64] mu (256 B) + float32[16] levels (64 B)
+#        + float32[2] (e_scale, sigma) (8 B) + uint32[4] (N, R, G, S) (16 B) = 408 B
+G_META_V2_BYTES = DIMENSION + DIMENSION * 4 + G_INT4_LEVELS * 4 + 2 * 4 + 4 * 4

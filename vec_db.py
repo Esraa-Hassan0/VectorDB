@@ -2,13 +2,16 @@
 vec_db.py -- a disk-based approximate nearest neighbour (ANN) index.
 
 Design in one paragraph: vectors live in a flat fixed-width file
-(`OpenSubtitles_en_20M_emb_64.dat`). Offline, we build a two-level (super -> child) k-means
-index over a PCA-rotated copy of the data, quantize the centroids to int8,
-encode every vector's residual with 16-byte residual PQ, and physically
-sort rows by cluster so a query reads contiguous blocks. At query time the
-same normalize -> rotate -> coarse scan -> PQ scan -> shortlist -> exact
-re-rank pipeline runs with zero caching, and every disk read is counted
-against `bytes_read` for grading.
+(`OpenSubtitles_en_20M_emb_64.dat`). Offline we build a proximity graph over
+all rows: rows are renumbered cluster by cluster, every row gets up to 32
+diversified neighbour links, and an int8 copy of every vector is stored next to
+the neighbour lists. A query picks a few entry nodes with a tiny two-level
+centroid table, walks the graph best-first (beam width = the public knob),
+scores candidates on their 64-byte int8 vectors, and finally reads float32 rows
+from the raw database only for candidates whose int8 score is too close to the
+10th best to decide. Nothing is cached between queries and every disk read is
+counted against `bytes_read`. The earlier two-level IVF-PQ index is kept as a
+fallback that is used only when the graph files are absent.
 
 This module is the public entry point. The supporting implementation lives in
 the `vec_index` package:
@@ -55,6 +58,18 @@ from vec_index import (
 )
 from vec_index.config import (
     CHILD_META_SUFFIX,
+    G_ENTRY1_SUFFIX,
+    G_ENTRY1_V1_SUFFIX,
+    G_ENTRY2_SUFFIX,
+    G_ENTRY2_V1_SUFFIX,
+    G_IDS_SUFFIX,
+    G_LEGACY_SUFFIXES,
+    G_META_SUFFIX,
+    G_NBR_SUFFIX,
+    G_SEED_SUFFIX,
+    G_SUFFIXES,
+    G_VEC4_SUFFIX,
+    G_VEC8_SUFFIX,
     CHILD_SUFFIX,
     CODES_FINE_SUFFIX,
     CODES_SUFFIX,
@@ -85,6 +100,10 @@ class VecDB:
         as absent, so it gets rebuilt instead of failing halfway through a load.
         """
         base = VecDB._index_base(database_file_path, index_file_path)
+        if all(os.path.exists(base + sfx) for sfx in G_SUFFIXES):
+            return True
+        if all(os.path.exists(base + sfx) for sfx in G_LEGACY_SUFFIXES):
+            return True
         suffixes = (
             ROT_CODEBOOK_SUFFIX,
             SUPER_SUFFIX,
@@ -119,6 +138,18 @@ class VecDB:
         self.codes_path = base + CODES_SUFFIX
         self.codes_fine_path = base + CODES_FINE_SUFFIX
         self.ids_path = base + IDS_SUFFIX
+
+        # Graph index sidecars (preferred when all of them are on disk)
+        self.g_meta_path = base + G_META_SUFFIX
+        self.g_vec4_path = base + G_VEC4_SUFFIX
+        self.g_vec8_path = base + G_VEC8_SUFFIX
+        self.g_nbr_path = base + G_NBR_SUFFIX
+        self.g_ids_path = base + G_IDS_SUFFIX
+        self.g_entry1_path = base + G_ENTRY1_SUFFIX
+        self.g_entry2_path = base + G_ENTRY2_SUFFIX
+        self.g_entry1_v1_path = base + G_ENTRY1_V1_SUFFIX
+        self.g_entry2_v1_path = base + G_ENTRY2_V1_SUFFIX
+        self.g_seed_path = base + G_SEED_SUFFIX
 
         if new_db:
             self._build_index()
@@ -155,6 +186,15 @@ class VecDB:
         return result
 
     def _build_index(self) -> None:
+        out_dir = os.path.dirname(self.g_meta_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        from vec_index.graph_build import build_graph_index
+
+        build_graph_index(self)
+
+    def _build_ivf_index(self) -> None:
+        """Legacy two-level IVF-PQ build (kept as a fallback)."""
         build.build_index(self)
 
     def retrieve_one(
@@ -228,7 +268,7 @@ if __name__ == "__main__":
 
     db_path = "OpenSubtitles_en_20M_emb_64.dat"
     test_path = args.test_path
-    n_probes = (33, 50, 77, 200, 650, 1400, 3500)
+    n_probes = (30, 60, 100, 200, 400, 800, 1600)  # beam widths; tune with tune_graph.py
 
     if not os.path.exists(db_path):
         raise SystemExit(f"Error: Could not find database '{db_path}'")
