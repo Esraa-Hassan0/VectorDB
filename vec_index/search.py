@@ -67,7 +67,6 @@ TUNING = {
     # for a guaranteed return before the 3 s grading limit.
     "soft_deadline_s": 2.0,
     "hard_deadline_s": 2.5,
-    "db_fadv_random": True,
     # Any-time exact re-rank: read the best fine candidates in small chunks,
     # stopping at the deadline.  The first chunk stays small so a slow disk is
     # detected quickly; later chunks widen when the machine is fast.
@@ -608,13 +607,6 @@ def retrieve_one(
 
     fd_ids = os.open(db.ids_path, os.O_RDONLY)
     fd_db = os.open(db.db_path, os.O_RDONLY)
-    if TUNING["db_fadv_random"] and hasattr(os, "posix_fadvise"):
-        try:
-            # Raw rows are scattered across the whole 5 GB file; tell the
-            # kernel not to waste readahead on them.
-            os.posix_fadvise(fd_db, 0, 0, os.POSIX_FADV_RANDOM)
-        except OSError:
-            pass
 
     all_ids: list[np.ndarray] = []
     all_scores: list[np.ndarray] = []
