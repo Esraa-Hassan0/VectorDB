@@ -105,7 +105,7 @@ In plain terms, a query first narrows 512 supers to a small subset, then their 1
     \item \textbf{Two shared lookup tables.} Build a $16\times16$ LUT for Stage A and another for Stage B by projecting the rotated query onto the two \texttt{int8} codebooks. The codebooks were already read with the bundle, so this step only adds $2{,}048$ B of comparison work.
     \item \textbf{Stage A coarse scan.} Visit the probed lists in file-offset order and scan \texttt{codes.u8} in chunks of at most 200,000 rows. For each row, add its base score (parent super score plus the \texttt{int4} residual dot product) to the 16 LUT lookups, and keep a running top-$R_{\text{coarse}}$ set. A candidate costs only $8 + 3.125 = 11.125$ units.
     \item \textbf{Stage B refinement.} Sort the surviving positions and fetch their 8-byte fine codes with coalesced \texttt{os.pread} runs. Add the Stage B contribution to each score, keep the best $R_{\text{fine}} \le 2{,}048$, and for $P < 300$ drop entries that fall more than $\text{pq\_gap}(P)$ below the 10th-best score (keeping at least the larger of $8k$ and 96 rows when that many survive).
-    \item \textbf{Exact re-ranking.} Fetch the surviving row IDs from \texttt{ids.u32} with coalesced reads, sort them, fetch the corresponding 256-byte raw rows from the database with coalesced reads, compute exact cosine similarity, and return the top 10 via \texttt{np.lexsort((r\_ids, -exact\_scores))} so ties go to the lowest row ID. Each re-ranked row costs $4 + 256 + 100 = 360$ units.
+    \item \textbf{Exact re-ranking.} Fetch the surviving row IDs from \texttt{ids.u32} with coalesced reads, sort them, fetch the corresponding 256-byte raw rows from the database with coalesced reads, compute exact cosine similarity, and return the top 10 via \texttt{np.lexsort((r\_ids, -exact\_scores))} so ties go to the lowest row ID. Each re-ranked row costs $4 + 256 + 100 = 360$ units. The shortlist is re-ranked best-first in chunks (256 rows, widening to 1,024 once the disk proves fast). If a query is still running near the 3 s limit --- for example because the page cache is thrashing --- it stops early and returns the best rows seen so far (soft deadline 2.0 s, hard deadline 2.5 s). On a healthy machine every chunk is processed, so recall and cost are unchanged.
 \end{enumerate}
 
 \section{The Tunable Parameter}
@@ -126,9 +126,9 @@ where $\alpha(P) = 0.075$ for $P < 200$, $0.060$ for $200 \le P < 700$, and $0.0
     \text{child\_gap} = 0.34 + 0.24t, \qquad
     \text{pq\_gap} = 0.20 + 0.08t.
 \]
-The super and child gaps switch off at $P \ge 750$, and \texttt{pq\_gap} switches off at $P \ge 300$: at that point the candidate count, not the tail of the score distribution, is what drives cost, and we would rather spend the bytes than risk clipping a true neighbour. The soft candidate budget is $P \times \overline{L} \times \beta$, with $\overline{L} = N/(K_1K_2) \approx 305$ and $\beta = 1.15$ for $P < 1{,}200$ ($1.20$ otherwise), and it never trims below 16 lists.
+The super and child gaps switch off at $P \ge 750$, and \texttt{pq\_gap} switches off at $P \ge 300$: at that point the candidate count, not the tail of the score distribution, is what drives cost, and we would rather spend the bytes than risk clipping a true neighbour. The soft candidate budget is $P \times \overline{L} \times \beta$, with $\overline{L} = N/(K_1K_2) \approx 305$ and $\beta = 1.15$ for $P < 1{,}200$ ($1.20$ otherwise), and it never trims below 16 lists. An absolute ceiling of $950{,}000$ rows also applies, so the widest probe drops the lowest-scoring tail lists instead of scanning the natural $1.2$M-row budget; on the evaluation set this cuts about $14\%$ of the per-query cost with no measurable recall loss.
 
-The self-audit in \texttt{vec\_db.py} sweeps the ladder \texttt{[33, 50, 77, 200, 650, 1400, 3500]}. The low end is deliberately cheap, the middle is dense enough to see where the recall curve bends, and the top two points give the 0.98 and 0.99 targets room for test-set variance. Table~\ref{tab:ladder} shows the widths the formulas produce for that ladder; even at the widest point the query opens only 303 supers and re-ranks at most 2,048 rows.
+The self-audit in \texttt{vec\_db.py} sweeps the ladder \texttt{[31, 48, 74, 190, 617, 1330, 3325]}. The low end is deliberately cheap, the middle is dense enough to see where the recall curve bends, and the top two points give the 0.98 and 0.99 targets room for test-set variance. Table~\ref{tab:ladder} shows the widths the formulas produce for that ladder; even at the widest point the query opens only 293 supers and re-ranks at most 2,048 rows.
 
 \begin{table}[h!]
 \centering
@@ -139,13 +139,13 @@ The self-audit in \texttt{vec\_db.py} sweeps the ladder \texttt{[33, 50, 77, 200
 \toprule
 \textbf{$P$} & \textbf{$t$} & \textbf{$c$} & \textbf{$R_{\text{fine}}$} \\
 \midrule
-33   & 0.008 & 13  & 141  \\
-50   & 0.115 & 17  & 184  \\
-77   & 0.226 & 23  & 244  \\
-200  & 0.472 & 43  & 454  \\
-650  & 0.776 & 97  & 977  \\
-1400 & 0.973 & 163 & 1{,}608 \\
-3500 & 1.000 & 303 & 2{,}048 \\
+31   & 0.000 & 12  & 135  \\
+48   & 0.104 & 16  & 180  \\
+74   & 0.216 & 22  & 238  \\
+190  & 0.459 & 42  & 439  \\
+617  & 0.762 & 93  & 944  \\
+1330 & 0.960 & 157 & 1{,}556 \\
+3325 & 1.000 & 293 & 2{,}048 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -337,7 +337,7 @@ Table~\ref{tab:mem} gives the working-memory upper bound for one query at the wi
 \begin{table}[h!]
 \centering
 \small
-\caption{Upper-bound working memory during one query at \texttt{n\_probe} $= 3{,}000$.}
+\caption{Upper-bound working memory during one query at \texttt{n\_probe} $= 3{,}325$.}
 \label{tab:mem}
 \begin{tabularx}{\linewidth}{@{} >{\raggedright\arraybackslash}X r @{}}
 \toprule
@@ -351,7 +351,7 @@ Shortlisted raw rows ($2{,}048 \times 256\text{ B}$) & $0.50\text{ MB}$ \\
 Temporary arrays from \texttt{argpartition} and concatenation & $< 4.0\text{ MB}$ \\
 \midrule
 \textbf{Total Working Memory (excluding Python/NumPy base)} & \textbf{$\approx 9.5\text{ MB}$} \\
-\textbf{Measured Peak RSS (total process, $P = 3{,}000$)} & \textbf{40.1 MB} \\
+\textbf{Measured Peak RSS (total process, $P = 3{,}325$)} & \textbf{74.9 MB} \\
 \bottomrule
 \end{tabularx}
 \end{table}
