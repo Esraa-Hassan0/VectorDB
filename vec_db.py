@@ -228,7 +228,7 @@ if __name__ == "__main__":
 
     db_path = "OpenSubtitles_en_20M_emb_64.dat"
     test_path = args.test_path
-    n_probes = (33, 50, 77, 200, 650, 1400, 3500)
+    n_probes = (31, 48, 74, 190, 617, 1330, 3325)
 
     if not os.path.exists(db_path):
         raise SystemExit(f"Error: Could not find database '{db_path}'")
@@ -318,9 +318,7 @@ if __name__ == "__main__":
     print(f"Avg v across {len(runs)} runs     : {mean_v:.4f}")
     if missed:
         missed_str = ", ".join(f"{t:.2f}" for t in missed)
-        print(
-            f"Official 7-target score : {official_score:.4f} (MISSED: {missed_str})"
-        )
+        print(f"Official 7-target score : {official_score:.4f} (MISSED: {missed_str})")
     else:
         print(f"Official 7-target score : {official_score:.4f} (7/7 targets met)")
     print(f"Queries > 3.0s limit    : {total_timeouts}")
