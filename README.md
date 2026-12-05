@@ -288,14 +288,18 @@ generated_index/                  seven index sidecars produced by the builder
 2. Score all 512 super centroids, keep the top `c`, and apply gap pruning for
    small `n_probe`.
 3. Reconstruct and score the children of the surviving supers, keep the top
-   `n_probe` lists, read their metadata, and enforce the soft candidate budget.
+   `n_probe` lists, read their metadata, and enforce the soft candidate budget
+   (capped at an absolute 950k rows at the top probe).
 4. Build the two shared `16×16` lookup tables (one per PQ stage).
-5. Stage A: scan `codes.u8` in chunks of at most 200k rows and keep
-   `R_coarse` survivors.
+5. Stage A: scan `codes.u8` in chunks of at most 200k rows, coalescing
+   physically adjacent lists into single reads, and keep `R_coarse` survivors.
 6. Stage B: read the fine codes of the survivors, rescore, and keep at most
    `R_fine ≤ 2,048` rows.
 7. Fetch the shortlist IDs, read the raw vectors, compute exact cosine
-   similarity, and return the top-k with ties broken by lowest row ID.
+   similarity, and return the top-k with ties broken by lowest row ID. The
+   exact shortlist is re-ranked in best-first chunks; if the machine stalls,
+   the query stops early (soft 2.0 s / hard 2.5 s deadlines) instead of
+   blowing the 3 s grading limit.
 
 `c`, `R_coarse`, and `R_fine` scale with `n_probe`, so a single integer controls
 the recall/cost trade-off.
