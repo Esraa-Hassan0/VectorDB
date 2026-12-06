@@ -196,7 +196,7 @@ python vec_db.py test_5_500_emb_64.dat
 
 `python vec_db.py` builds the index if needed, computes exact ground truth in a
 separate process, then sweeps the submission ladder
-`[33, 50, 77, 200, 650, 1400, 3500]`. It prints average recall@10, cost per
+`[31, 48, 74, 190, 617, 1330, 3325]`. It prints average recall@10, cost per
 query, the score `v`, latency, and peak memory for each probe value.
 
 For a byte-accounting audit of one text query, call the self-audit demo in
@@ -310,7 +310,7 @@ the recall/cost trade-off.
 
 - **No caching.** `VecDB` keeps only file paths and each query returns its own
   cost counters; all layout information is re-derived per query from file sizes.
-- **Memory.** Measured retrieval peak RSS is roughly 30–40 MB across the probe
+- **Memory.** Measured retrieval peak RSS is roughly 30–53 MB across the probe
   ladder, well below the 200 MB budget. Generation and indexing stream data to
   disk and use a few GB at peak.
 - **Dataset files are not committed.** `*.dat*`, `*.gz`, `OpenSubtitles_en_*`,
