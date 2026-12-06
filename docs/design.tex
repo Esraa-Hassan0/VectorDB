@@ -303,21 +303,21 @@ Table~\ref{tab:finalcost} re-measures the cost side of the final 8-byte two-stag
 \begin{table}[h!]
 \centering
 \small
-\caption{Cost of the shipped two-stage index on 500 held-out queries (\texttt{test\_5\_500\_emb\_64.dat}). $v = 10\log_{10}(\text{cost})$.}
+\caption{Cost of the shipped two-stage index on 500 held-out queries (\texttt{test\_5125\_500\_emb\_64.dat}). $v = 10\log_{10}(\text{cost})$.}
 \label{tab:finalcost}
 \begin{tabular}{@{} r r r r @{}}
 \toprule
 \textbf{\texttt{n\_probe}} & \textbf{Cost/q} & \textbf{$v$} & \textbf{Peak RSS} \\
 \midrule
-30   & $0.301\text{M}$  & 54.79 & 29.8 MB \\
-45   & $0.392\text{M}$  & 55.93 & 30.3 MB \\
-77   & $0.579\text{M}$  & 57.63 & 30.3 MB \\
-200  & $1.23\text{M}$   & 60.88 & 31.5 MB \\
-500  & $2.71\text{M}$   & 64.33 & 32.7 MB \\
-1024 & $5.21\text{M}$   & 67.17 & 34.9 MB \\
-1400 & $7.09\text{M}$   & 68.51 & 36.6 MB \\
-1536 & $7.72\text{M}$   & 68.88 & 37.3 MB \\
-3000 & $14.1\text{M}$   & 71.48 & 40.1 MB \\
+30   & $0.300\text{M}$  & 54.78 & 29.8 MB \\
+45   & $0.391\text{M}$  & 55.93 & 29.9 MB \\
+77   & $0.576\text{M}$  & 57.60 & 30.6 MB \\
+200  & $1.22\text{M}$   & 60.87 & 33.4 MB \\
+500  & $2.70\text{M}$   & 64.32 & 39.2 MB \\
+1024 & $5.21\text{M}$   & 67.17 & 44.4 MB \\
+1400 & $7.09\text{M}$   & 68.51 & 48.3 MB \\
+1536 & $7.72\text{M}$   & 68.88 & 49.3 MB \\
+3000 & $13.0\text{M}$   & 71.14 & 50.6 MB \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -326,13 +326,13 @@ Compared with the Exp 4 row at the same probe count, the shipped build is roughl
 
 \subsection{Final Probe Ladder}
 
-For submission we use the seven probe values \texttt{[33, 50, 77, 200, 650, 1400, 3500]}. The first three target the 0.75--0.85 region without paying for lists we do not need, 200 and 650 cover the middle of the curve, and 1400 and 3500 give the 0.98 and 0.99 targets room for test-set variance. The spacing is deliberately uneven: recall grows quickly at first and then flattens, so equal steps in $P$ would waste budget at the top and under-probe the bottom.
+For submission we use the seven probe values \texttt{[31, 48, 74, 190, 617, 1330, 3325]}. The first three target the 0.75--0.85 region without paying for lists we do not need, 190 and 617 cover the middle of the curve, and 1330 and 3325 give the 0.98 and 0.99 targets room for test-set variance. The spacing is deliberately uneven: recall grows quickly at first and then flattens, so equal steps in $P$ would waste budget at the top and under-probe the bottom.
 
 \section{Memory and Rule Compliance}
 
 All allocations inside \texttt{retrieve\_one()} are bounded and released when the function returns. Lists are scanned in chunks of at most 200,000 rows, Stage A keeps at most 32,000 survivors, the shortlist is capped at $R_{\text{fine}} \le 2{,}048$, and raw vectors are fetched with explicit \texttt{os.pread} calls rather than memory-mapped slices of the 5.12 GB file.
 
-Table~\ref{tab:mem} gives the working-memory upper bound for one query at the widest setting. Measured end-to-end with the shipped index, peak RSS ranges from \textbf{29.8 MB} at $P = 33$ to \textbf{40.1 MB} at $P = 3{,}000$ --- well under the 200 MB limit. The slowest measured setting averages about \textbf{383 ms}, comfortably inside the three-second budget; that timing used a same-size placeholder for the raw database, so the exact re-rank seeks are optimistic, but the scan work that dominates the query is real.
+Table~\ref{tab:mem} gives the working-memory upper bound for one query at the widest setting. Measured end-to-end with the shipped index and the real raw database, peak RSS stays between roughly \textbf{30 MB} at the low end and \textbf{53 MB} at the widest setting --- well under the 200 MB limit. The widest setting averages \textbf{79 ms} per query and the slowest single query takes \textbf{307 ms}, comfortably inside the three-second budget.
 
 \begin{table}[h!]
 \centering
@@ -348,10 +348,10 @@ One Stage A chunk of up to 200,000 rows (8 B codes + \texttt{float32} scores) & 
 Stage B survivors (up to 32,000 rows: 8 B codes + scores) & $\approx 0.4\text{ MB}$ \\
 Running best-$R$ set ($R \le 2{,}048$): scores and positions & $< 0.03\text{ MB}$ \\
 Shortlisted raw rows ($2{,}048 \times 256\text{ B}$) & $0.50\text{ MB}$ \\
-Temporary arrays from \texttt{argpartition} and concatenation & $< 4.0\text{ MB}$ \\
+Transient read, gather, and concatenate buffers while scanning a chunk & $\approx 19\text{ MB}$ \\
 \midrule
-\textbf{Total Working Memory (excluding Python/NumPy base)} & \textbf{$\approx 9.5\text{ MB}$} \\
-\textbf{Measured Peak RSS (total process, $P = 3{,}325$)} & \textbf{35.2 MB} \\
+\textbf{Total Working Memory (excluding Python/NumPy base)} & \textbf{$\approx 25\text{ MB}$} \\
+\textbf{Measured Peak RSS (total process, $P = 3{,}325$)} & \textbf{52.7 MB} \\
 \bottomrule
 \end{tabularx}
 \end{table}
